@@ -1,0 +1,823 @@
+/// Comprehensive unit tests for MS-CAB v1.3 checksums (`CSUMCompute`), DOS datetimes,
+/// compression bitfields, `CFHEADER`/`CFFOLDER`/`CFFILE`/`CFDATA` parsing, official
+/// `rust-cab` test vectors, error rejection, and `CabinetWriter` -> `CabinetReader` round-trips.
+namespace cab_archive
+
+priv fn assert_bytes_eq(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    while i < actual.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+// ---------------------------------------------------------------------------
+// 1. CSUMCompute Tests (sizes 0, 1, 2, 3, 4, 5, 7, 8, 100 + MS-CAB spec vectors)
+// ---------------------------------------------------------------------------
+
+test "csum_empty_and_all_tail_lengths" {
+    // Empty
+    assert Checksum.new().value() == 0u32
+    assert csum_compute([], 0u32) == 0u32
+
+    // 1 byte: big-endian 1-byte tail -> b0
+    let b1: [u8; 1] = [0xABu8]
+    assert csum_compute(b1, 0u32) == 0x0000_00ABu32
+
+    // 2 bytes: big-endian 2-byte tail -> (b0 << 8) | b1
+    let b2: [u8; 2] = [0x12u8, 0x34u8]
+    assert csum_compute(b2, 0u32) == 0x0000_1234u32
+
+    // 3 bytes: big-endian 3-byte tail -> (b0 << 16) | (b1 << 8) | b2
+    let b3: [u8; 3] = [0x12u8, 0x34u8, 0x56u8]
+    assert csum_compute(b3, 0u32) == 0x0012_3456u32
+
+    // 4 bytes: little-endian 4-byte word -> b0 | (b1<<8) | (b2<<16) | (b3<<24)
+    let b4: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    assert csum_compute(b4, 0u32) == 0x4433_2211u32
+
+    // 5 bytes: 1 LE word ^ 1-byte tail
+    let b5: [u8; 5] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+    assert csum_compute(b5, 0u32) == (0x4433_2211u32 ^ 0x0000_0055u32)
+
+    // 7 bytes: 1 LE word ^ 3-byte BE tail
+    let b7: [u8; 7] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0xAAu8, 0xBBu8, 0xCCu8]
+    assert csum_compute(b7, 0u32) == (0x0403_0201u32 ^ 0x00AA_BBCCu32)
+
+    // 8 bytes: 2 LE words XORed
+    let b8: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    assert csum_compute(b8, 0u32) == (0x0403_0201u32 ^ 0x4030_2010u32)
+
+    // 100 bytes: exercises 16-byte unrolled loop + 4-byte loop + incremental equivalence
+    let b100: Vec<u8> = Vec.with_capacity_u8(100u64)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        b100.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let oneshot: u32 = csum_compute(b100.view_of(), 0u32)
+    let inc: Checksum = Checksum.new()
+    let bv: [u8] = b100.view_of()
+    inc.update(bv[0u64..3u64])
+    inc.update(bv[3u64..20u64])
+    inc.update(bv[20u64..57u64])
+    inc.update(bv[57u64..100u64])
+    assert inc.value() == oneshot
+}
+
+test "csum_official_rust_cab_and_spec_vectors" {
+    // Vector 1: "\x0e\0\x0e\0Hello, world!\n" => 0x7f2e1a4c
+    let payload1: Vec<u8> = str_bytes("Hello, world!\n")
+    assert cfdata_checksum(14u16, 14u16, [], payload1.view_of()) == 0x7F2E_1A4Cu32
+
+    // Vector 2: "\x1d\0\x1d\0Hello, world!\nSee you later!\n" => 0x3509541a
+    let payload2: Vec<u8> = str_bytes("Hello, world!\nSee you later!\n")
+    assert cfdata_checksum(29u16, 29u16, [], payload2.view_of()) == 0x3509_541Au32
+
+    // Vector 3: official MS-CAB specification example => 0x30a65abd
+    let spec_body: Vec<u8> = str_bytes(
+        "#include <stdio.h>\r\n\r\nvoid main(void)\r\n{\r\n    printf(\"Hello, world!\\n\");\r\n}\r\n#include <stdio.h>\r\n\r\nvoid main(void)\r\n{\r\n    printf(\"Welcome!\\n\");\r\n}\r\n\r\n",
+    )
+    assert spec_body.len() == 0x97u64
+    assert cfdata_checksum(0x0097u16, 0x0097u16, [], spec_body.view_of()) == 0x30A6_5ABDu32
+}
+
+// ---------------------------------------------------------------------------
+// 2. DOS DateTime & CompressionType Bitfield Tests
+// ---------------------------------------------------------------------------
+
+test "dos_datetime_conversion_clamping_and_validation" {
+    // 2018-01-06 15:19:42 <-> (0x4c26, 0x7a75)
+    let dt1: DosDateTime = DosDateTime {
+        year: 2018u16,
+        month: 1u8,
+        day: 6u8,
+        hour: 15u8,
+        minute: 19u8,
+        second: 42u8,
+    }
+    let bits1: (u16, u16) = DosDateTime.to_bits(dt1)
+    assert bits1.0 == 0x4C26u16
+    assert bits1.1 == 0x7A75u16
+    assert DosDateTime.from_bits(0x4C26u16, 0x7A75u16) == .Some(dt1)
+
+    // Clamp below 1980
+    let early: DosDateTime = DosDateTime {
+        year: 1977u16, month: 2u8, day: 3u8, hour: 4u8, minute: 5u8, second: 6u8,
+    }
+    let b_early: (u16, u16) = DosDateTime.to_bits(early)
+    assert b_early.0 == 0x0021u16 && b_early.1 == 0x0000u16
+
+    // Clamp above 2107
+    let late: DosDateTime = DosDateTime {
+        year: 2110u16, month: 2u8, day: 3u8, hour: 4u8, minute: 5u8, second: 6u8,
+    }
+    let b_late: (u16, u16) = DosDateTime.to_bits(late)
+    assert b_late.0 == 0xFF9Fu16 && b_late.1 == 0xBF7Du16
+
+    // Round odd second up with carry (2012-03-04 05:06:59 -> 05:07:00)
+    let odd: DosDateTime = DosDateTime {
+        year: 2012u16, month: 3u8, day: 4u8, hour: 5u8, minute: 6u8, second: 59u8,
+    }
+    let b_odd: (u16, u16) = DosDateTime.to_bits(odd)
+    assert b_odd.0 == 0x4064u16 && b_odd.1 == 0x28E0u16
+    let .Some(dec_odd) = DosDateTime.from_bits(b_odd.0, b_odd.1) else { assert false }
+    assert dec_odd.hour == 5u8 && dec_odd.minute == 7u8 && dec_odd.second == 0u8
+
+    // Leap year Feb 29 valid in 2024, invalid in 2023
+    let leap_bits: (u16, u16) = DosDateTime.to_bits(DosDateTime {
+        year: 2024u16, month: 2u8, day: 29u8, hour: 12u8, minute: 0u8, second: 0u8,
+    })
+    assert DosDateTime.from_bits(leap_bits.0, leap_bits.1) is .Some(_)
+    let bad_feb29: u16 = ((2023u16 - 1980u16) << 9u16) | (2u16 << 5u16) | 29u16
+    assert DosDateTime.from_bits(bad_feb29, 0u16) is .None
+    assert DosDateTime.from_bits(0u16, 0u16) is .None // month=0, day=0
+    assert DosDateTime.from_bits(0x0021u16, 24u16 << 11u16) is .None // hour=24
+}
+
+test "compression_type_bitfields_roundtrip_and_rejection" {
+    assert CompressionType.from_bitfield(0x0000u16)? == .None
+    assert CompressionType.from_bitfield(0x0001u16)? == .MsZip
+    assert CompressionType.from_bitfield(0x1472u16)? == .Quantum { level: 7u16, memory: 20u16 }
+    assert CompressionType.from_bitfield(0x1503u16)? == .Lzx { window_bits: 21u16 }
+
+    assert CompressionType.None.to_bitfield() == 0x0000u16
+    assert CompressionType.MsZip.to_bitfield() == 0x0001u16
+    assert (CompressionType.Quantum { level: 7u16, memory: 20u16 }).to_bitfield() == 0x1472u16
+    assert (CompressionType.Lzx { window_bits: 21u16 }).to_bitfield() == 0x1503u16
+
+    // Invalid kind (4), invalid Quantum level (0), invalid LZX window (14)
+    assert (try CompressionType.from_bitfield(0x0004u16)) is .Err(.InvalidCompressionType { .. })
+    assert (try CompressionType.from_bitfield(0x1402u16)) is .Err(.InvalidCompressionType { .. })
+    assert (try CompressionType.from_bitfield(0x0E03u16)) is .Err(.InvalidCompressionType { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Official rust-cab Binary Cabinet Vectors
+// ---------------------------------------------------------------------------
+
+test "read_rust_cab_uncompressed_one_file" {
+    let bin: [u8; 89] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x59u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        // CFFOLDER
+        0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        // CFFILE
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xBAu8, 0x59u8, 0x01u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        // CFDATA
+        0x4Cu8, 0x1Au8, 0x2Eu8, 0x7Fu8, 0x0Eu8, 0x00u8, 0x0Eu8, 0x00u8,
+        0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x2Cu8, 0x20u8, 0x77u8,
+        0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8, 0x21u8, 0x0Au8,
+    ]
+    let reader: CabinetReader = CabinetReader.open(bin)?
+    assert reader.cabinet.header.set_id == 0x1234u16
+    assert reader.cabinet.header.i_cabinet == 0u16
+    assert reader.cabinet.folders.len() == 1u64
+    assert reader.cabinet.files.len() == 1u64
+    let f: FileEntry = reader.cabinet.files[0u64]
+    assert f.is_read_only()
+    assert !f.is_name_utf()
+    let .Some(dt) = f.datetime() else { assert false }
+    assert dt.year == 1997u16 && dt.month == 3u8 && dt.day == 12u8
+    assert dt.hour == 11u8 && dt.minute == 13u8 && dt.second == 52u8
+
+    let body: Vec<u8> = reader.read_file(bin, "hi.txt")?
+    let exp: Vec<u8> = str_bytes("Hello, world!\n")
+    assert_bytes_eq(body.view_of(), exp.view_of())
+}
+
+test "read_rust_cab_uncompressed_two_blocks_and_utf8_snowman" {
+    // Two CFDATA blocks for single file "hi.txt" ("Hello," + " world!\n")
+    let bin2: [u8; 97] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x61u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xBAu8, 0x59u8, 0x01u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        // CFDATA 0: "Hello,"
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x06u8, 0x00u8,
+        0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x2Cu8,
+        // CFDATA 1: " world!\n"
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x08u8, 0x00u8, 0x08u8, 0x00u8,
+        0x20u8, 0x77u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8, 0x21u8, 0x0Au8,
+    ]
+    let r2: CabinetReader = CabinetReader.open(bin2)?
+    let d2: Vec<u8> = r2.read_file(bin2, "hi.txt")?
+    let exp2: Vec<u8> = str_bytes("Hello, world!\n")
+    assert_bytes_eq(d2.view_of(), exp2.view_of())
+
+    // Non-ASCII UTF-8 filename "\u{2603}.txt" (ATTR_NAME_IS_UTF = 0x80)
+    let bin_utf: [u8; 85] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x55u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x44u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xBAu8, 0x59u8, 0xA0u8, 0x00u8,
+        0xE2u8, 0x98u8, 0x83u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x3Du8, 0x0Fu8, 0x08u8, 0x56u8, 0x09u8, 0x00u8, 0x09u8, 0x00u8,
+        0x53u8, 0x6Eu8, 0x6Fu8, 0x77u8, 0x6Du8, 0x61u8, 0x6Eu8, 0x21u8,
+        0x0Au8,
+    ]
+    let ru: CabinetReader = CabinetReader.open(bin_utf)?
+    assert ru.cabinet.files[0u64].is_name_utf()
+    assert ru.cabinet.files[0u64].is_archive()
+    let uname: [u8; 7] = [0xE2u8, 0x98u8, 0x83u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8]
+    let du: Vec<u8> = ru.read_file_bytes(bin_utf, uname)?
+    let exp_u: Vec<u8> = str_bytes("Snowman!\n")
+    assert_bytes_eq(du.view_of(), exp_u.view_of())
+}
+
+test "read_rust_cab_mszip_one_and_two_files" {
+    // Official rust-cab MSZIP single-file cabinet (with 4 trailing bytes after BFINAL=1)
+    let bin1: [u8; 97] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x61u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8,
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x16u8, 0x00u8, 0x0Eu8, 0x00u8,
+        0x43u8, 0x4Bu8, 0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8,
+        0x51u8, 0x28u8, 0xCFu8, 0x2Fu8, 0xCAu8, 0x49u8, 0x51u8, 0xE4u8,
+        0x02u8, 0x00u8, 0x24u8, 0xF2u8, 0x04u8, 0x94u8,
+    ]
+    let r1: CabinetReader = CabinetReader.open(bin1)?
+    let d1: Vec<u8> = r1.read_file(bin1, "hi.txt")?
+    let exp1: Vec<u8> = str_bytes("Hello, world!\n")
+    assert_bytes_eq(d1.view_of(), exp1.view_of())
+
+    // Official rust-cab MSZIP two-file solid cabinet ("hi.txt" + "bye.txt")
+    let bin2: [u8; 136] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x88u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0x5Bu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8,
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x62u8, 0x79u8, 0x65u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x25u8, 0x00u8, 0x1Du8, 0x00u8,
+        0x43u8, 0x4Bu8, 0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8,
+        0x51u8, 0x28u8, 0xCFu8, 0x2Fu8, 0xCAu8, 0x49u8, 0x51u8, 0xE4u8,
+        0x0Au8, 0x4Eu8, 0x4Du8, 0x55u8, 0xA8u8, 0xCCu8, 0x2Fu8, 0x55u8,
+        0xC8u8, 0x49u8, 0x2Cu8, 0x49u8, 0x2Du8, 0x52u8, 0xE4u8, 0x02u8,
+        0x00u8, 0x93u8, 0xFCu8, 0x09u8, 0x91u8,
+    ]
+    let r2: CabinetReader = CabinetReader.open(bin2)?
+    let f_hi: Vec<u8> = r2.read_file(bin2, "hi.txt")?
+    let f_bye: Vec<u8> = r2.read_file(bin2, "bye.txt")?
+    let full: Vec<u8> = r2.read_folder(bin2, 0u16)?
+    let exp_bye: Vec<u8> = str_bytes("See you later!\n")
+    let exp_full: Vec<u8> = str_bytes("Hello, world!\nSee you later!\n")
+    assert_bytes_eq(f_hi.view_of(), exp1.view_of())
+    assert_bytes_eq(f_bye.view_of(), exp_bye.view_of())
+    assert_bytes_eq(full.view_of(), exp_full.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 4. Header Flags: RESERVE_PRESENT + PREV_CABINET + NEXT_CABINET
+// ---------------------------------------------------------------------------
+
+test "header_with_reserve_prev_and_next_cabinet_strings" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    // Construct CFHEADER with flags = PREV (1) | NEXT (2) | RESERVE_PRESENT (4) = 7
+    let hdr_res: [u8; 5] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x42u8]
+    let fold_res: [u8; 3] = [0x11u8, 0x22u8, 0x33u8]
+    let data_res: [u8; 2] = [0xAAu8, 0x55u8]
+    let prev_cab: Vec<u8> = str_bytes("disk1.cab")
+    let prev_dsk: Vec<u8> = str_bytes("Disk 1")
+    let next_cab: Vec<u8> = str_bytes("disk3.cab")
+    let next_dsk: Vec<u8> = str_bytes("Disk 3")
+    let fname: Vec<u8> = str_bytes("note.txt")
+    let body: Vec<u8> = str_bytes("Reserved CAB OK!")
+
+    let header_len: u64 = 36u64 + 4u64 + 5u64
+        + (prev_cab.len() + 1u64) + (prev_dsk.len() + 1u64)
+        + (next_cab.len() + 1u64) + (next_dsk.len() + 1u64)
+    let coff_files: u64 = header_len + 8u64 + 3u64
+    let coff_data: u64 = coff_files + 16u64 + fname.len() + 1u64
+    let total_size: u64 = coff_data + 8u64 + 2u64 + body.len()
+
+    push_u32_le(mut raw, FILE_SIGNATURE)
+    push_u32_le(mut raw, 0u32)
+    push_u32_le(mut raw, total_size.to_u32())
+    push_u32_le(mut raw, 0u32)
+    push_u32_le(mut raw, coff_files.to_u32())
+    push_u32_le(mut raw, 0u32)
+    raw.push(3u8)
+    raw.push(1u8)
+    push_u16_le(mut raw, 1u16)
+    push_u16_le(mut raw, 1u16)
+    push_u16_le(mut raw, FLAG_PREV_CABINET | FLAG_NEXT_CABINET | FLAG_RESERVE_PRESENT)
+    push_u16_le(mut raw, 0xCAFEu16)
+    push_u16_le(mut raw, 1u16)
+    // Reserve sizes + header reserve
+    push_u16_le(mut raw, 5u16)
+    raw.push(3u8)
+    raw.push(2u8)
+    let i: u64 = 0u64
+    while i < 5u64 { raw.push(hdr_res[i]); i += 1u64 }
+    // prev / next strings
+    let s1: [u8] = prev_cab.view_of()
+    let j: u64 = 0u64
+    while j < s1.len() { raw.push(s1[j]); j += 1u64 }
+    raw.push(0u8)
+    let s2: [u8] = prev_dsk.view_of()
+    j = 0u64
+    while j < s2.len() { raw.push(s2[j]); j += 1u64 }
+    raw.push(0u8)
+    let s3: [u8] = next_cab.view_of()
+    j = 0u64
+    while j < s3.len() { raw.push(s3[j]); j += 1u64 }
+    raw.push(0u8)
+    let s4: [u8] = next_dsk.view_of()
+    j = 0u64
+    while j < s4.len() { raw.push(s4[j]); j += 1u64 }
+    raw.push(0u8)
+    // CFFOLDER + reserve
+    push_u32_le(mut raw, coff_data.to_u32())
+    push_u16_le(mut raw, 1u16)
+    push_u16_le(mut raw, CTYPE_NONE)
+    raw.push(fold_res[0u64])
+    raw.push(fold_res[1u64])
+    raw.push(fold_res[2u64])
+    // CFFILE
+    push_u32_le(mut raw, body.len().to_u32())
+    push_u32_le(mut raw, 0u32)
+    push_u16_le(mut raw, 0u16)
+    push_u16_le(mut raw, 0x4C26u16)
+    push_u16_le(mut raw, 0x7A75u16)
+    push_u16_le(mut raw, ATTR_ARCH)
+    let fnv: [u8] = fname.view_of()
+    j = 0u64
+    while j < fnv.len() { raw.push(fnv[j]); j += 1u64 }
+    raw.push(0u8)
+    // CFDATA with data reserve included in CSUMCompute
+    let csum: u32 = cfdata_checksum(body.len().to_u16(), body.len().to_u16(), data_res, body.view_of())
+    push_u32_le(mut raw, csum)
+    push_u16_le(mut raw, body.len().to_u16())
+    push_u16_le(mut raw, body.len().to_u16())
+    raw.push(data_res[0u64])
+    raw.push(data_res[1u64])
+    let bv: [u8] = body.view_of()
+    j = 0u64
+    while j < bv.len() { raw.push(bv[j]); j += 1u64 }
+
+    assert raw.len() == total_size
+    let rv: [u8] = raw.view_of()
+    let r: CabinetReader = CabinetReader.open(rv)?
+    assert r.cabinet.header.set_id == 0xCAFEu16
+    assert r.cabinet.header.i_cabinet == 1u16
+    assert r.cabinet.header.has_prev && r.cabinet.header.has_next
+    assert_bytes_eq(r.cabinet.header.header_reserve.slice(rv), hdr_res)
+    assert_bytes_eq(r.cabinet.header.prev_cabinet.slice(rv), prev_cab.view_of())
+    assert_bytes_eq(r.cabinet.header.prev_disk.slice(rv), prev_dsk.view_of())
+    assert_bytes_eq(r.cabinet.header.next_cabinet.slice(rv), next_cab.view_of())
+    assert_bytes_eq(r.cabinet.header.next_disk.slice(rv), next_dsk.view_of())
+    assert_bytes_eq(r.cabinet.folders[0u64].reserve.slice(rv), fold_res)
+    let got: Vec<u8> = r.read_file(rv, "note.txt")?
+    assert_bytes_eq(got.view_of(), body.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 5. Negative / Error Rejection Tests
+// ---------------------------------------------------------------------------
+
+test "reject_invalid_signature_version_size_and_truncation" {
+    // Empty / truncated header
+    assert (try CabinetHeader.parse([])) is .Err(.UnexpectedEof { .. })
+    let short35: [u8; 35] = [0u8; 35]
+    assert (try CabinetHeader.parse(short35)) is .Err(.UnexpectedEof { .. })
+
+    // Bad signature
+    let bad_sig: [u8; 36] = [0u8; 36]
+    assert (try CabinetHeader.parse(bad_sig)) is .Err(.InvalidSignature { offset: 0u64 })
+
+    // Build minimal valid 36-byte empty cabinet then mutate fields
+    let base: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    base[0u64] = 0x4Du8
+    base[1u64] = 0x53u8
+    base[2u64] = 0x43u8
+    base[3u64] = 0x46u8
+    base[8u64] = 36u8
+    base[16u64] = 36u8
+    base[24u64] = 3u8
+    base[25u64] = 1u8
+    assert (try CabinetHeader.parse(base.view_of())) is .Ok(_)
+
+    // Unsupported version 1.4 and 2.0
+    base[24u64] = 4u8
+    assert (try CabinetHeader.parse(base.view_of())) is .Err(.UnsupportedVersion { major: 1u8, minor: 4u8 })
+    base[24u64] = 0u8
+    base[25u64] = 2u8
+    assert (try CabinetHeader.parse(base.view_of())) is .Err(.UnsupportedVersion { major: 2u8, minor: 0u8 })
+    base[24u64] = 3u8
+    base[25u64] = 1u8
+
+    // Declared cb_cabinet > actual buffer length
+    base[8u64] = 100u8
+    assert (try CabinetHeader.parse(base.view_of())) is .Err(.InvalidCabinetSize { .. })
+}
+
+test "reject_corrupted_checksum_and_short_uncompressed_block" {
+    let w: CabinetWriter = CabinetWriter.new()
+    let f0: u16 = w.add_folder(.None)?
+    let msg: Vec<u8> = str_bytes("integrity-checked payload")
+    w.add_file(f0, "check.bin", msg.view_of())?
+    let cab: Vec<u8> = w.finish()?
+
+    // Corrupt last payload byte -> ChecksumMismatch
+    let corrupt: Vec<u8> = Vec.with_capacity_u8(cab.len())
+    let i: u64 = 0u64
+    while i < cab.len() {
+        corrupt.push(cab[i])
+        i += 1u64
+    }
+    let last: u64 = corrupt.len() - 1u64
+    corrupt[last] = corrupt[last] ^ 0x01u8
+
+    let r_strict: CabinetReader = CabinetReader.open(corrupt.view_of())?
+    assert (try r_strict.read_file(corrupt.view_of(), "check.bin")) is .Err(.ChecksumMismatch { .. })
+
+    // With checksum verification disabled, it reads the mutated byte without failing
+    let r_nocheck: CabinetReader = CabinetReader.open_with_options(corrupt.view_of(), false)?
+    let raw_got: Vec<u8> = r_nocheck.read_file(corrupt.view_of(), "check.bin")?
+    assert raw_got.len() == msg.len()
+    assert raw_got[raw_got.len() - 1u64] == (msg[msg.len() - 1u64] ^ 0x01u8)
+
+    // Short uncompressed block (cb_data=4 != cb_uncomp=0x1d) -> InvalidDataBlockSize
+    let short_blk: [u8; 103] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x67u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0x5Bu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x62u8, 0x79u8, 0x65u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x1Du8, 0x00u8,
+        0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8,
+    ]
+    let rs: CabinetReader = CabinetReader.open(short_blk)?
+    assert (try rs.read_file(short_blk, "hi.txt")) is .Err(.InvalidDataBlockSize { .. })
+}
+
+test "reject_lzx_and_quantum_codecs_gracefully" {
+    // Official rust-cab LZX cabinet parses metadata cleanly, then rejects decompression
+    let lzx_bin: [u8; 151] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x97u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Du8, 0x05u8, 0x00u8, 0x00u8,
+        0x5Bu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x03u8, 0x13u8,
+        0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x21u8, 0x53u8, 0x0Du8, 0xB2u8, 0x20u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x21u8, 0x53u8, 0x0Bu8, 0xB2u8, 0x20u8, 0x00u8,
+        0x62u8, 0x79u8, 0x65u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x5Cu8, 0xEFu8, 0x2Au8, 0xC7u8, 0x34u8, 0x00u8, 0x1Fu8, 0x00u8,
+        0x5Bu8, 0x80u8, 0x80u8, 0x8Du8, 0x00u8, 0x30u8, 0xF0u8, 0x01u8,
+        0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8,
+        0x6Fu8, 0x2Cu8, 0x20u8, 0x77u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8,
+        0x21u8, 0x0Du8, 0x0Au8, 0x53u8, 0x65u8, 0x65u8, 0x20u8, 0x79u8,
+        0x6Fu8, 0x75u8, 0x20u8, 0x6Cu8, 0x61u8, 0x74u8, 0x65u8, 0x72u8,
+        0x21u8, 0x0Du8, 0x0Au8, 0x00u8,
+    ]
+    let rl: CabinetReader = CabinetReader.open(lzx_bin)?
+    assert rl.cabinet.folders[0u64].compression == .Lzx { window_bits: 19u16 }
+    assert rl.cabinet.files.len() == 2u64
+    assert (try rl.read_file(lzx_bin, "hi.txt")) is .Err(.UnsupportedCompression { .. })
+
+    // Mutate compression word to Quantum(4, 15) = 0x0F42
+    let q_bin: Vec<u8> = Vec.with_capacity_u8(151u64)
+    let i: u64 = 0u64
+    while i < 151u64 { q_bin.push(lzx_bin[i]); i += 1u64 }
+    q_bin[42u64] = 0x42u8
+    q_bin[43u64] = 0x0Fu8
+    let rq: CabinetReader = CabinetReader.open(q_bin.view_of())?
+    assert rq.cabinet.folders[0u64].compression == .Quantum { level: 4u16, memory: 15u16 }
+    assert (try rq.read_file(q_bin.view_of(), "hi.txt")) is .Err(.UnsupportedCompression { .. })
+}
+
+test "reject_file_not_found_and_folder_out_of_bounds" {
+    let w: CabinetWriter = CabinetWriter.new()
+    let f0: u16 = w.add_folder(.None)?
+    let d: Vec<u8> = str_bytes("abc")
+    w.add_file(f0, "exists.txt", d.view_of())?
+    let raw: Vec<u8> = w.finish()?
+
+    let r: CabinetReader = CabinetReader.open(raw.view_of())?
+    assert (try r.read_file(raw.view_of(), "missing.txt")) is .Err(.FileNotFound)
+
+    // Corrupt CFFILE.folder_index (at coff_files + 8 = 44 + 8 = 52) to 99
+    let bad: Vec<u8> = Vec.with_capacity_u8(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() { bad.push(raw[i]); i += 1u64 }
+    bad[52u64] = 99u8
+    assert (try Cabinet.parse(bad.view_of())) is .Err(.FolderIndexOutOfBounds { folder_index: 99u16, num_folders: 1u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 6. CabinetWriter -> CabinetReader Full Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "writer_roundtrip_none_multi_folder_multi_block_and_reserves" {
+    let w: CabinetWriter = CabinetWriter.new()
+    w.set_cabinet_id(0xBEEFu16, 2u16)
+    let hres: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    w.set_header_reserve(hres)?
+    w.set_data_reserve_size(3u8)
+
+    let f0: u16 = w.add_folder_with_reserve(.None, [0x9Au8, 0xBCu8])?
+    let f1: u16 = w.add_folder(.None)?
+
+    let dt: DosDateTime = DosDateTime {
+        year: 2025u16, month: 11u8, day: 20u8, hour: 14u8, minute: 35u8, second: 18u8,
+    }
+    let small: Vec<u8> = str_bytes("small config value\n")
+    // Large file > 32 KiB (40,000 bytes) crossing two CFDATA blocks
+    let big: Vec<u8> = Vec.with_capacity_u8(40_000u64)
+    let i: u64 = 0u64
+    while i < 40_000u64 {
+        big.push(((i * 17u64 + (i >> 5u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let tail: Vec<u8> = str_bytes("after-big-file")
+
+    w.add_file_with_meta(f0, "empty.txt", [], dt, ATTR_RDONLY | ATTR_HIDDEN)?
+    w.add_file_with_meta(f0, "cfg/app.ini", small.view_of(), dt, ATTR_SYSTEM | ATTR_ARCH | ATTR_EXEC)?
+    w.add_file(f1, "fw/blob.bin", big.view_of())?
+    w.add_file(f1, "fw/tail.txt", tail.view_of())?
+
+    let cab: Vec<u8> = w.finish()?
+    let cv: [u8] = cab.view_of()
+    let r: CabinetReader = CabinetReader.open(cv)?
+
+    assert r.cabinet.header.set_id == 0xBEEFu16
+    assert r.cabinet.header.i_cabinet == 2u16
+    assert r.cabinet.header.data_reserve_size == 3u8
+    assert_bytes_eq(r.cabinet.header.header_reserve.slice(cv), hres)
+    assert r.cabinet.folders.len() == 2u64
+    assert r.cabinet.folders[1u64].num_cfdata == 2u16
+    assert r.cabinet.files.len() == 4u64
+
+    let e0: FileEntry = r.cabinet.files[0u64]
+    assert e0.is_read_only() && e0.is_hidden() && !e0.is_system()
+    assert e0.datetime() == .Some(dt)
+    let e1: FileEntry = r.cabinet.files[1u64]
+    assert e1.is_system() && e1.is_archive() && e1.is_exec()
+
+    assert r.read_file(cv, "empty.txt")?.len() == 0u64
+    assert_bytes_eq(r.read_file(cv, "cfg/app.ini")?.view_of(), small.view_of())
+    assert_bytes_eq(r.read_file(cv, "fw/blob.bin")?.view_of(), big.view_of())
+    assert_bytes_eq(r.read_file(cv, "fw/tail.txt")?.view_of(), tail.view_of())
+    // Re-read earlier file in f1 to exercise rewind path
+    assert_bytes_eq(r.read_file(cv, "fw/blob.bin")?.view_of(), big.view_of())
+}
+
+test "writer_roundtrip_mszip_solid_multi_block_and_random_access" {
+    let w: CabinetWriter = CabinetWriter.new()
+    let f_none: u16 = w.add_folder(.None)?
+    let f_zip: u16 = w.add_folder(.MsZip)?
+
+    let manifest: Vec<u8> = str_bytes("{\"version\":\"1.0\",\"codec\":\"mszip\"}\n")
+    w.add_file(f_none, "manifest.json", manifest.view_of())?
+
+    // Build 4 files in the same solid MSZIP folder totaling ~72 KiB (3 CFDATA blocks)
+    let file_a: Vec<u8> = Vec.with_capacity_u8(20_000u64)
+    let file_b: Vec<u8> = Vec.with_capacity_u8(20_000u64)
+    let file_c: Vec<u8> = Vec.with_capacity_u8(20_000u64)
+    let file_d: Vec<u8> = Vec.with_capacity_u8(12_000u64)
+
+    let pattern: Vec<u8> = str_bytes("INFO [cab_archive] solid folder record id=0123456789 status=OK\n")
+    let plen: u64 = pattern.len()
+    let i: u64 = 0u64
+    while i < 20_000u64 {
+        file_a.push(pattern[i % plen])
+        file_b.push(pattern[(i + 7u64) % plen])
+        file_c.push(((i / 13u64 + (i % 5u64)) & 0x7Fu64).to_u8())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 12_000u64 {
+        file_d.push(pattern[(j + 19u64) % plen])
+        j += 1u64
+    }
+
+    w.add_file(f_zip, "logs/part_a.log", file_a.view_of())?
+    w.add_file(f_zip, "logs/part_b.log", file_b.view_of())?
+    w.add_file(f_zip, "logs/part_c.bin", file_c.view_of())?
+    w.add_file(f_zip, "logs/part_d.log", file_d.view_of())?
+
+    let cab: Vec<u8> = w.finish()?
+    // Verify genuine compression happened (72 KiB solid data should shrink well below 25 KiB)
+    assert cab.len() < 25_000u64
+
+    let cv: [u8] = cab.view_of()
+    let r: CabinetReader = CabinetReader.open(cv)?
+    assert r.cabinet.folders[1u64].num_cfdata == 3u16
+
+    // Sequential read across solid folder (reuses cursor without rewinding)
+    assert_bytes_eq(r.read_file(cv, "manifest.json")?.view_of(), manifest.view_of())
+    assert_bytes_eq(r.read_file(cv, "logs/part_a.log")?.view_of(), file_a.view_of())
+    assert_bytes_eq(r.read_file(cv, "logs/part_b.log")?.view_of(), file_b.view_of())
+    assert_bytes_eq(r.read_file(cv, "logs/part_c.bin")?.view_of(), file_c.view_of())
+    assert_bytes_eq(r.read_file(cv, "logs/part_d.log")?.view_of(), file_d.view_of())
+
+    // Out-of-order random access (rewinds folder cursor cleanly)
+    assert_bytes_eq(r.read_file(cv, "logs/part_b.log")?.view_of(), file_b.view_of())
+    assert_bytes_eq(r.read_file(cv, "logs/part_a.log")?.view_of(), file_a.view_of())
+}
+
+test "writer_rejects_invalid_metadata_and_codecs" {
+    let w: CabinetWriter = CabinetWriter.new()
+    assert (try w.add_folder(.Lzx { window_bits: 15u16 })) is .Err(.UnsupportedCompression { .. })
+    assert (try w.add_folder(.Quantum { level: 1u16, memory: 10u16 })) is .Err(.UnsupportedCompression { .. })
+
+    let f0: u16 = w.add_folder(.None)?
+    assert (try w.add_file(f0, "", [])) is .Err(.InvalidWriterInput { .. })
+    assert (try w.add_file(99u16, "a.txt", [])) is .Err(.FolderIndexOutOfBounds { .. })
+
+    let nul_name: [u8; 4] = [0x61u8, 0x00u8, 0x62u8, 0x63u8]
+    let bad_spec: WriterFileSpec = WriterFileSpec.new(nul_name, [])
+    assert (try w.add_file_spec(f0, move bad_spec)) is .Err(.InvalidString { offset: 1u64 })
+}
+
+test "read_rust_cab_deduplicated_files_sharing_offset" {
+    // Official rust-cab vector: hi.txt (off=0, len=14), cp.txt (off=0, len=14), bye.txt (off=14, len=15)
+    let bin: [u8; 151] = [
+        0x4Du8, 0x53u8, 0x43u8, 0x46u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x97u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8,
+        0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0x72u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x68u8, 0x69u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x0Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x63u8, 0x70u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x0Fu8, 0x00u8, 0x00u8, 0x00u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x6Cu8, 0x22u8, 0xE7u8, 0x59u8, 0x01u8, 0x00u8,
+        0x62u8, 0x79u8, 0x65u8, 0x2Eu8, 0x74u8, 0x78u8, 0x74u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Du8, 0x00u8, 0x1Du8, 0x00u8,
+        0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x2Cu8, 0x20u8, 0x77u8,
+        0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8, 0x21u8, 0x0Au8, 0x53u8, 0x65u8,
+        0x65u8, 0x20u8, 0x79u8, 0x6Fu8, 0x75u8, 0x20u8, 0x6Cu8, 0x61u8,
+        0x74u8, 0x65u8, 0x72u8, 0x21u8, 0x0Au8,
+    ]
+    let r: CabinetReader = CabinetReader.open(bin)?
+    let exp_hi: Vec<u8> = str_bytes("Hello, world!\n")
+    let exp_bye: Vec<u8> = str_bytes("See you later!\n")
+    assert_bytes_eq(r.read_file(bin, "hi.txt")?.view_of(), exp_hi.view_of())
+    assert_bytes_eq(r.read_file(bin, "cp.txt")?.view_of(), exp_hi.view_of())
+    assert_bytes_eq(r.read_file(bin, "bye.txt")?.view_of(), exp_bye.view_of())
+}
+
+test "folder_with_zero_data_blocks_handles_empty_and_rejects_nonzero" {
+    let w: CabinetWriter = CabinetWriter.new()
+    let f0: u16 = w.add_folder(.None)?
+    w.add_file(f0, "empty.bin", [])?
+    let cab: Vec<u8> = w.finish()?
+    let r: CabinetReader = CabinetReader.open(cab.view_of())?
+    assert r.cabinet.folders[0u64].num_cfdata == 0u16
+    assert r.read_file(cab.view_of(), "empty.bin")?.len() == 0u64
+
+    // Patch CFFILE.uncompressed_size (at offset 44) to 5 bytes while folder still has 0 blocks
+    let bad: Vec<u8> = Vec.with_capacity_u8(cab.len())
+    let i: u64 = 0u64
+    while i < cab.len() { bad.push(cab[i]); i += 1u64 }
+    bad[44u64] = 5u8
+    let r2: CabinetReader = CabinetReader.open(bad.view_of())?
+    assert (try r2.read_file(bad.view_of(), "empty.bin")) is .Err(.FileOutOfBounds { .. })
+}
+
+@overflow(wrap)
+priv fn test_fnv_chunk(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()) * 0x0100_0000_01B3u64
+        i += 1u64
+    }
+    h
+}
+
+test "reader_fold_file_entry_matches_read_file_across_blocks" {
+    let w: CabinetWriter = CabinetWriter.new()
+    let fn0: u16 = w.add_folder(.None)?
+    let fz1: u16 = w.add_folder(.MsZip)?
+
+    let big: Vec<u8> = Vec.with_capacity_u8(40_000u64)
+    let i: u64 = 0u64
+    while i < 40_000u64 {
+        big.push(((i * 31u64 + (i / 17u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    w.add_file(fn0, "none_big.bin", big.view_of())?
+    w.add_file(fz1, "zip_big.bin", big.view_of())?
+    let cab: Vec<u8> = w.finish()?
+    let cv: [u8] = cab.view_of()
+
+    let exp_h: u64 = test_fnv_chunk(0xCBF2_9CE4_8422_2325u64, big.view_of())
+    let r: CabinetReader = CabinetReader.open(cv)?
+    let h_none: u64 = r.fold_file_entry(cv, r.cabinet.files[0u64], 0xCBF2_9CE4_8422_2325u64, test_fnv_chunk)?
+    let h_zip: u64 = r.fold_file_entry(cv, r.cabinet.files[1u64], 0xCBF2_9CE4_8422_2325u64, test_fnv_chunk)?
+    assert h_none == exp_h
+    assert h_zip == exp_h
+}
+
+test "header_prev_only_next_only_and_string_limit" {
+    // PREV_CABINET only (no NEXT, no RESERVE)
+    let prev_only: Vec<u8> = Vec.new<u8>()
+    let p_cab: Vec<u8> = str_bytes("p.cab")
+    let p_dsk: Vec<u8> = str_bytes("D0")
+    let total: u64 = 36u64 + p_cab.len() + 1u64 + p_dsk.len() + 1u64
+    push_u32_le(mut prev_only, FILE_SIGNATURE)
+    push_u32_le(mut prev_only, 0u32)
+    push_u32_le(mut prev_only, total.to_u32())
+    push_u32_le(mut prev_only, 0u32)
+    push_u32_le(mut prev_only, total.to_u32())
+    push_u32_le(mut prev_only, 0u32)
+    prev_only.push(3u8)
+    prev_only.push(1u8)
+    push_u16_le(mut prev_only, 0u16)
+    push_u16_le(mut prev_only, 0u16)
+    push_u16_le(mut prev_only, FLAG_PREV_CABINET)
+    push_u16_le(mut prev_only, 7u16)
+    push_u16_le(mut prev_only, 2u16)
+    let i: u64 = 0u64
+    while i < p_cab.len() { prev_only.push(p_cab[i]); i += 1u64 }
+    prev_only.push(0u8)
+    i = 0u64
+    while i < p_dsk.len() { prev_only.push(p_dsk[i]); i += 1u64 }
+    prev_only.push(0u8)
+
+    let h: CabinetHeader = CabinetHeader.parse(prev_only.view_of())?
+    assert h.has_prev && !h.has_next
+    assert_bytes_eq(h.prev_cabinet.slice(prev_only.view_of()), p_cab.view_of())
+    assert_bytes_eq(h.prev_disk.slice(prev_only.view_of()), p_dsk.view_of())
+
+    // Overlong NUL-terminated string (> 255 non-NUL bytes) -> InvalidString
+    let long_s: Vec<u8> = Vec.filled<u8>(260u64, 0x41u8)
+    long_s[259u64] = 0u8
+    assert (try parse_nul_string(long_s.view_of(), 0u64)) is .Err(.InvalidString { offset: 0u64 })
+}
+
+test "dos_datetime_carry_across_month_leap_and_year_boundaries" {
+    // 2023-12-31 23:59:59 -> rounds up to 2024-01-01 00:00:00
+    let nye: DosDateTime = DosDateTime {
+        year: 2023u16, month: 12u8, day: 31u8, hour: 23u8, minute: 59u8, second: 59u8,
+    }
+    let b_nye: (u16, u16) = DosDateTime.to_bits(nye)
+    let .Some(d_nye) = DosDateTime.from_bits(b_nye.0, b_nye.1) else { assert false }
+    assert d_nye.year == 2024u16 && d_nye.month == 1u8 && d_nye.day == 1u8
+    assert d_nye.hour == 0u8 && d_nye.minute == 0u8 && d_nye.second == 0u8
+
+    // 2024-02-28 23:59:59 -> rounds up to 2024-02-29 00:00:00 (leap year)
+    let leap_eve: DosDateTime = DosDateTime {
+        year: 2024u16, month: 2u8, day: 28u8, hour: 23u8, minute: 59u8, second: 59u8,
+    }
+    let b_le: (u16, u16) = DosDateTime.to_bits(leap_eve)
+    let .Some(d_le) = DosDateTime.from_bits(b_le.0, b_le.1) else { assert false }
+    assert d_le.year == 2024u16 && d_le.month == 2u8 && d_le.day == 29u8
+
+    // 2107-12-31 23:59:59 -> clamps to 2107-12-31 23:59:58 (0xFF9F, 0xBF7D)
+    let max_dt: DosDateTime = DosDateTime {
+        year: 2107u16, month: 12u8, day: 31u8, hour: 23u8, minute: 59u8, second: 59u8,
+    }
+    let b_max: (u16, u16) = DosDateTime.to_bits(max_dt)
+    assert b_max.0 == 0xFF9Fu16 && b_max.1 == 0xBF7Du16
+}

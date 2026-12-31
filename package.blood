@@ -1,0 +1,13 @@
+/// Pure Blood binary codec for Microsoft Cabinet (`.cab`, MS-CAB v1.3) archives:
+/// `CFHEADER`, `CFFOLDER`, `CFFILE`, `CFDATA`, official `CSUMCompute` 32-bit XOR
+/// checksum, DOS timestamps and attributes, zero-allocation header/index/uncompressed
+/// parsing, full RFC 1951 MSZIP (`"CK"` 32 KiB sliding-window DEFLATE) decompressor
+/// and compressor, sequential-cursor `CabinetReader`, and canonical `CabinetWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "cab_archive"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

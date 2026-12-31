@@ -1,0 +1,538 @@
+/// High-level Microsoft Cabinet reader (`Cabinet` and `CabinetReader`) plus
+/// zero-allocation uncompressed (`None`) cabinet extraction helpers.
+///
+/// ## Sequential Folder Caching (`CabinetReader`)
+/// In MS-CAB archives, multiple files share a single solid-compressed `CFFOLDER`.
+/// `CabinetReader` caches the active folder's `MsZipDecompressor`, block cursor, and
+/// currently decoded `CFDATA` slice so reading files sequentially within the same
+/// folder inflates each `CFDATA` block **exactly once** (never restarting from block 0
+/// per file), while still supporting arbitrary random access or rewinding when needed.
+namespace cab_archive
+
+/// Indexed view of a parsed MS-CAB archive (borrowing the caller's `[u8]` slice for payloads & names).
+pub struct Cabinet {
+    pub header: CabinetHeader
+    pub folders: Vec<FolderEntry>
+    pub files: Vec<FileEntry>
+}
+
+/// Parse a complete MS-CAB header, folder table, and file index from `buf`.
+pub fn Cabinet.parse(buf: [u8]) -> Cabinet fails { CabError } {
+    let header: CabinetHeader = CabinetHeader.parse(buf)?
+
+    let folders: Vec<FolderEntry> = Vec.with_capacity<FolderEntry>(header.num_folders.to_u64())
+    let fit: FolderIter = FolderIter.new(header)
+    loop {
+        match fit.next(buf)? {
+            .Some(fe) => folders.push(fe),
+            .None => break,
+        }
+    }
+
+    let files: Vec<FileEntry> = Vec.with_capacity<FileEntry>(header.num_files.to_u64())
+    let flit: FileIter = FileIter.new(header)
+    loop {
+        match flit.next(buf)? {
+            .Some(fi) => files.push(fi),
+            .None => break,
+        }
+    }
+
+    Cabinet { header, folders, files }
+}
+
+/// Look up the first `FileEntry` whose raw name bytes match `name`.
+pub fn Cabinet.find_file(cab: Cabinet, buf: [u8], name: [u8]) -> Option<FileEntry> {
+    let i: u64 = 0u64
+    let n: u64 = cab.files.len()
+    while i < n {
+        let f: FileEntry = cab.files[i]
+        if bytes_eq(f.name.slice(buf), name) {
+            return .Some(f)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up the first `FileEntry` whose name matches the UTF-8 string `name`.
+pub fn Cabinet.find_file_str(cab: Cabinet, buf: [u8], name: str) -> Option<FileEntry> {
+    let i: u64 = 0u64
+    let n: u64 = cab.files.len()
+    while i < n {
+        let f: FileEntry = cab.files[i]
+        if bytes_eq_str(f.name.slice(buf), name) {
+            return .Some(f)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sequential-cursor cabinet reader supporting both `CompressionType.None` and
+/// `CompressionType.MsZip` folders with `CSUMCompute` verification and cross-file
+/// folder decompression caching.
+pub struct CabinetReader {
+    pub cabinet: Cabinet
+    priv mszip: MsZipDecompressor
+    priv active_folder: i32
+    priv block_index: u64
+    priv block_pos: u64
+    priv block_start_uncomp: u64
+    priv block_end_uncomp: u64
+    priv cur_block_payload: ByteSpan
+    priv cur_block_is_mszip: bool
+    priv has_loaded_block: bool
+    priv verify_checksums: bool
+}
+
+/// Open a `CabinetReader` over `buf` with `CFDATA` checksum verification enabled.
+pub fn CabinetReader.open(buf: [u8]) -> CabinetReader fails { CabError } {
+    CabinetReader.open_with_options(buf, true)?
+}
+
+/// Open a `CabinetReader` over `buf`, optionally disabling `CFDATA` checksum verification.
+pub fn CabinetReader.open_with_options(
+    buf: [u8],
+    verify_checksums: bool,
+) -> CabinetReader fails { CabError } {
+    let cabinet: Cabinet = Cabinet.parse(buf)?
+    CabinetReader {
+        cabinet,
+        mszip: MsZipDecompressor.new(),
+        active_folder: -1i32,
+        block_index: 0u64,
+        block_pos: 0u64,
+        block_start_uncomp: 0u64,
+        block_end_uncomp: 0u64,
+        cur_block_payload: ByteSpan.empty(),
+        cur_block_is_mszip: false,
+        has_loaded_block: false,
+        verify_checksums,
+    }
+}
+
+/// Reset the active folder decompression cursor to the beginning of `folder_idx`.
+priv fn CabinetReader.reset_folder_cursor(
+    mut r: CabinetReader,
+    folder_idx: u16,
+) fails { CabError } {
+    if folder_idx.to_u64() >= r.cabinet.folders.len() {
+        fail .FolderIndexOutOfBounds {
+            folder_index: folder_idx,
+            num_folders: r.cabinet.header.num_folders,
+        }
+    }
+    let folder: FolderEntry = r.cabinet.folders[folder_idx.to_u64()]
+    match folder.compression {
+        .None => {},
+        .MsZip => {
+            r.mszip.reset()
+        },
+        .Quantum { .. } | .Lzx { .. } => {
+            fail .UnsupportedCompression { compression: folder.compression }
+        },
+    }
+    r.active_folder = folder_idx.to_i32()
+    r.block_index = 0u64
+    r.block_pos = folder.coff_cab_start.to_u64()
+    r.block_start_uncomp = 0u64
+    r.block_end_uncomp = 0u64
+    r.cur_block_payload = ByteSpan.empty()
+    r.cur_block_is_mszip = folder.compression == .MsZip
+    r.has_loaded_block = false
+}
+
+/// Advance the active folder cursor to load and (if MSZIP) inflate the next `CFDATA` block.
+/// Returns `true` if a block was loaded, or `false` if the folder has no more blocks.
+priv fn CabinetReader.load_next_block(
+    mut r: CabinetReader,
+    buf: [u8],
+) -> bool fails { CabError } {
+    let folder: FolderEntry = r.cabinet.folders[r.active_folder.to_u64()]
+    if r.block_index >= folder.num_cfdata.to_u64() {
+        r.has_loaded_block = false
+        return false
+    }
+    let blk: DataBlockHeader = parse_data_block(
+        buf,
+        r.block_pos,
+        r.cabinet.header.data_reserve_size,
+        r.block_index,
+    )?
+    if r.verify_checksums {
+        verify_data_block_checksum(buf, blk, r.block_index)?
+    }
+
+    let uncomp_len: u64 = blk.cb_uncomp.to_u64()
+    if r.cur_block_is_mszip {
+        r.mszip.decompress_block_in_place(blk.payload.slice(buf), uncomp_len)?
+    } else {
+        // Uncompressed (`None`) folder must have cbData == cbUncomp.
+        if blk.cb_data != blk.cb_uncomp {
+            fail .InvalidDataBlockSize {
+                block_index: r.block_index,
+                cb_data: blk.cb_data,
+                cb_uncomp: blk.cb_uncomp,
+            }
+        }
+        r.cur_block_payload = blk.payload
+    }
+
+    r.block_start_uncomp = r.block_end_uncomp
+    r.block_end_uncomp = r.block_start_uncomp + uncomp_len
+    r.block_pos = blk.next_offset
+    r.block_index += 1u64
+    r.has_loaded_block = true
+    true
+}
+
+/// Return the uncompressed bytes of the currently loaded `CFDATA` block.
+@inline(always)
+priv fn CabinetReader.current_block_bytes(r: CabinetReader, buf: [u8]) -> [u8] {
+    if r.cur_block_is_mszip {
+        r.mszip.last_block_slice()
+    } else {
+        r.cur_block_payload.slice(buf)
+    }
+}
+
+/// Extract the full uncompressed contents of `file` into `out` (appending to `out`).
+///
+/// Reuses the active folder's decompression state whenever `file` belongs to the
+/// currently active folder at `folder_offset >= current_block_start`, avoiding
+/// redundant decompression across files in the same solid folder.
+pub fn CabinetReader.read_file_entry_into(
+    mut r: CabinetReader,
+    buf: [u8],
+    file: FileEntry,
+    mut out: Vec<u8>,
+) fails { CabError } {
+    let fidx: u16 = file.folder_index
+    let target_start: u64 = file.folder_offset.to_u64()
+    let remaining: u64 = file.uncompressed_size.to_u64()
+
+    // Ensure folder compression is validated even for zero-byte files.
+    let need_reset: bool = r.active_folder != fidx.to_i32()
+        || !r.has_loaded_block
+        || target_start < r.block_start_uncomp
+    if need_reset {
+        r.reset_folder_cursor(fidx)?
+    }
+
+    if remaining == 0u64 {
+        return ()
+    }
+
+    // Load initial block if none is loaded yet.
+    if !r.has_loaded_block {
+        if !r.load_next_block(buf)? {
+            fail .FileOutOfBounds {
+                folder_offset: target_start,
+                size: remaining,
+                available: 0u64,
+            }
+        }
+    }
+
+    // Advance sequentially until `target_start` falls inside the currently loaded block.
+    while target_start >= r.block_end_uncomp {
+        if !r.load_next_block(buf)? {
+            fail .FileOutOfBounds {
+                folder_offset: target_start,
+                size: remaining,
+                available: r.block_end_uncomp,
+            }
+        }
+    }
+
+    let cur_off: u64 = target_start
+    while remaining > 0u64 {
+        if cur_off >= r.block_end_uncomp {
+            if !r.load_next_block(buf)? {
+                fail .FileOutOfBounds {
+                    folder_offset: target_start,
+                    size: file.uncompressed_size.to_u64(),
+                    available: r.block_end_uncomp,
+                }
+            }
+        }
+        let blk_bytes: [u8] = r.current_block_bytes(buf)
+        let in_blk: u64 = cur_off - r.block_start_uncomp
+        let avail: u64 = blk_bytes.len() - in_blk
+        let take: u64 = if remaining < avail { remaining } else { avail }
+        let k: u64 = 0u64
+        while k < take {
+            out.push(blk_bytes[in_blk + k])
+            k += 1u64
+        }
+        cur_off += take
+        remaining -= take
+    }
+}
+
+/// Extract a file by `FileEntry` and return its uncompressed bytes as a `Vec<u8>`.
+pub fn CabinetReader.read_file_entry(
+    mut r: CabinetReader,
+    buf: [u8],
+    file: FileEntry,
+) -> Vec<u8> fails { CabError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(file.uncompressed_size.to_u64())
+    r.read_file_entry_into(buf, file, mut out)?
+    out
+}
+
+/// Extract a file by raw name bytes and return its uncompressed bytes as a `Vec<u8>`.
+pub fn CabinetReader.read_file_bytes(
+    mut r: CabinetReader,
+    buf: [u8],
+    name: [u8],
+) -> Vec<u8> fails { CabError } {
+    match r.cabinet.find_file(buf, name) {
+        .Some(file) => r.read_file_entry(buf, file)?,
+        .None => fail .FileNotFound,
+    }
+}
+
+/// Extract a file by UTF-8 name string and return its uncompressed bytes as a `Vec<u8>`.
+@inline(always)
+pub fn CabinetReader.read_file(
+    mut r: CabinetReader,
+    buf: [u8],
+    name: str,
+) -> Vec<u8> fails { CabError } {
+    match r.cabinet.find_file_str(buf, name) {
+        .Some(file) => r.read_file_entry(buf, file)?,
+        .None => fail .FileNotFound,
+    }
+}
+
+/// Read the entire decompressed byte stream of folder `folder_idx`.
+pub fn CabinetReader.read_folder(
+    mut r: CabinetReader,
+    buf: [u8],
+    folder_idx: u16,
+) -> Vec<u8> fails { CabError } {
+    r.reset_folder_cursor(folder_idx)?
+    let out: Vec<u8> = Vec.new<u8>()
+    while r.load_next_block(buf)? {
+        let blk_bytes: [u8] = r.current_block_bytes(buf)
+        let i: u64 = 0u64
+        while i < blk_bytes.len() {
+            out.push(blk_bytes[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Stream a file's uncompressed chunks directly through a caller-supplied callback state
+/// without allocating a temporary `Vec<u8>` for the file body!
+///
+/// Used by high-throughput streaming consumers (such as FNV-1a folding benchmarks and
+/// integrity verifiers) to avoid extra copies of decompressed file payloads.
+pub fn CabinetReader.fold_file_entry(
+    mut r: CabinetReader,
+    buf: [u8],
+    file: FileEntry,
+    h0: u64,
+    fold_fn: fn(u64, [u8]) -> u64,
+) -> u64 fails { CabError } {
+    let fidx: u16 = file.folder_index
+    let target_start: u64 = file.folder_offset.to_u64()
+    let remaining: u64 = file.uncompressed_size.to_u64()
+
+    let need_reset: bool = r.active_folder != fidx.to_i32()
+        || !r.has_loaded_block
+        || target_start < r.block_start_uncomp
+    if need_reset {
+        r.reset_folder_cursor(fidx)?
+    }
+
+    if remaining == 0u64 {
+        return h0
+    }
+
+    if !r.has_loaded_block {
+        if !r.load_next_block(buf)? {
+            fail .FileOutOfBounds {
+                folder_offset: target_start,
+                size: remaining,
+                available: 0u64,
+            }
+        }
+    }
+
+    while target_start >= r.block_end_uncomp {
+        if !r.load_next_block(buf)? {
+            fail .FileOutOfBounds {
+                folder_offset: target_start,
+                size: remaining,
+                available: r.block_end_uncomp,
+            }
+        }
+    }
+
+    let h: u64 = h0
+    let cur_off: u64 = target_start
+    while remaining > 0u64 {
+        if cur_off >= r.block_end_uncomp {
+            if !r.load_next_block(buf)? {
+                fail .FileOutOfBounds {
+                    folder_offset: target_start,
+                    size: file.uncompressed_size.to_u64(),
+                    available: r.block_end_uncomp,
+                }
+            }
+        }
+        let blk_bytes: [u8] = r.current_block_bytes(buf)
+        let in_blk: u64 = cur_off - r.block_start_uncomp
+        let avail: u64 = blk_bytes.len() - in_blk
+        let take: u64 = if remaining < avail { remaining } else { avail }
+        h = fold_fn(h, blk_bytes[in_blk..in_blk + take])
+        cur_off += take
+        remaining -= take
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Helpers for Uncompressed (`None`) Cabinets
+// ---------------------------------------------------------------------------
+
+/// Borrow a single-block uncompressed (`None`) file directly from `buf` with zero heap
+/// allocations, verifying the block's `CSUMCompute` checksum when `csum != 0`.
+///
+/// Fails with `.FileOutOfBounds` if the file spans multiple `CFDATA` blocks (use
+/// `fold_none_file_zero_alloc` or `CabinetReader` for multi-block files) or
+/// `.UnsupportedCompression` if the folder is not `CompressionType.None`.
+pub fn read_none_file_single_block_zero_alloc(
+    buf: [u8],
+    hdr: CabinetHeader,
+    file: FileEntry,
+) -> [u8] fails { CabError } {
+    let folder: FolderEntry = get_folder_zero_alloc(buf, hdr, file.folder_index)?
+    if folder.compression != .None {
+        fail .UnsupportedCompression { compression: folder.compression }
+    }
+    let start: u64 = file.folder_offset.to_u64()
+    let size: u64 = file.uncompressed_size.to_u64()
+    if size == 0u64 {
+        return buf[0u64..0u64]
+    }
+    let bit: DataBlockIter = DataBlockIter.new(folder, hdr.data_reserve_size)
+    let cur: u64 = 0u64
+    let bidx: u64 = 0u64
+    loop {
+        match bit.next(buf)? {
+            .Some(blk) => {
+                if blk.cb_data != blk.cb_uncomp {
+                    fail .InvalidDataBlockSize {
+                        block_index: bidx,
+                        cb_data: blk.cb_data,
+                        cb_uncomp: blk.cb_uncomp,
+                    }
+                }
+                let blen: u64 = blk.cb_uncomp.to_u64()
+                let blk_end: u64 = cur + blen
+                if start >= cur && start < blk_end {
+                    verify_data_block_checksum(buf, blk, bidx)?
+                    let rel: u64 = start - cur
+                    if size > blen - rel {
+                        fail .FileOutOfBounds {
+                            folder_offset: start,
+                            size,
+                            available: blen - rel,
+                        }
+                    }
+                    let pay: [u8] = blk.payload.slice(buf)
+                    return pay[rel..rel + size]
+                }
+                cur = blk_end
+                bidx += 1u64
+            },
+            .None => fail .FileOutOfBounds { folder_offset: start, size, available: cur },
+        }
+    }
+}
+
+/// Walk every `CFHEADER`, `CFFOLDER`, `CFFILE`, and uncompressed (`None`) `CFDATA` block
+/// in `buf` with **zero heap allocations**, verifying all `CSUMCompute` checksums and
+/// folding every file's payload through `fold_fn`.
+pub fn walk_none_cabinet_zero_alloc(
+    buf: [u8],
+    h0: u64,
+    fold_fn: fn(u64, [u8]) -> u64,
+) -> (u64, u64) fails { CabError } {
+    let hdr: CabinetHeader = CabinetHeader.parse(buf)?
+    let h: u64 = h0
+    let file_count: u64 = 0u64
+
+    // Validate all folders are `None`.
+    let foit: FolderIter = FolderIter.new(hdr)
+    loop {
+        match foit.next(buf)? {
+            .Some(folder) => {
+                if folder.compression != .None {
+                    fail .UnsupportedCompression { compression: folder.compression }
+                }
+            },
+            .None => break,
+        }
+    }
+
+    // Iterate every file entry and fold its uncompressed byte ranges directly from CFDATA blocks.
+    let flit: FileIter = FileIter.new(hdr)
+    loop {
+        match flit.next(buf)? {
+            .Some(file) => {
+                file_count += 1u64
+                h = fold_fn(h, file.name.slice(buf))
+                let folder: FolderEntry = get_folder_zero_alloc(buf, hdr, file.folder_index)?
+                let start: u64 = file.folder_offset.to_u64()
+                let rem: u64 = file.uncompressed_size.to_u64()
+                if rem > 0u64 {
+                    let bit: DataBlockIter = DataBlockIter.new(folder, hdr.data_reserve_size)
+                    let cur: u64 = 0u64
+                    let bidx: u64 = 0u64
+                    let need_off: u64 = start
+                    while rem > 0u64 {
+                        match bit.next(buf)? {
+                            .Some(blk) => {
+                                if blk.cb_data != blk.cb_uncomp {
+                                    fail .InvalidDataBlockSize {
+                                        block_index: bidx,
+                                        cb_data: blk.cb_data,
+                                        cb_uncomp: blk.cb_uncomp,
+                                    }
+                                }
+                                let blen: u64 = blk.cb_uncomp.to_u64()
+                                let blk_end: u64 = cur + blen
+                                if need_off < blk_end {
+                                    verify_data_block_checksum(buf, blk, bidx)?
+                                    let rel: u64 = need_off - cur
+                                    let avail: u64 = blen - rel
+                                    let take: u64 = if rem < avail { rem } else { avail }
+                                    let pay: [u8] = blk.payload.slice(buf)
+                                    h = fold_fn(h, pay[rel..rel + take])
+                                    need_off += take
+                                    rem -= take
+                                }
+                                cur = blk_end
+                                bidx += 1u64
+                            },
+                            .None => fail .FileOutOfBounds {
+                                folder_offset: start,
+                                size: file.uncompressed_size.to_u64(),
+                                available: cur,
+                            },
+                        }
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+
+    (h, file_count)
+}

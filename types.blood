@@ -1,0 +1,769 @@
+/// MS-CAB v1.3 constants, data structures, DOS datetime conversion, and zero-allocation
+/// parsers/iterators for `CFHEADER`, `CFFOLDER`, `CFFILE`, and `CFDATA`.
+///
+/// Every parsing function and cursor in this module performs **zero heap allocations**
+/// (`@budget(max_heap_allocs: 0)` compatible) and returns zero-copy `ByteSpan`s into
+/// the caller's `[u8]` archive slice.
+namespace cab_archive
+
+/// 4-byte MS-CAB file signature `"MSCF"` stored little-endian (`0x4643534D`).
+pub const FILE_SIGNATURE: u32 = 0x4643_534Du32
+
+/// Maximum supported cabinet format major version (`1`).
+pub const VERSION_MAJOR: u8 = 1u8
+/// Maximum supported cabinet format minor version (`3`).
+pub const VERSION_MINOR: u8 = 3u8
+
+/// Maximum total cabinet byte size per MS-CAB specification (`2 GiB - 1`).
+pub const MAX_TOTAL_CAB_SIZE: u32 = 0x7FFF_FFFFu32
+/// Maximum `cbCFHeader` application reserve data size (`60,000` bytes).
+pub const MAX_HEADER_RESERVE_SIZE: u64 = 60_000u64
+/// Maximum `cbCFFolder` application reserve data size (`255` bytes).
+pub const MAX_FOLDER_RESERVE_SIZE: u64 = 255u64
+/// Maximum `cbCFData` application reserve data size (`255` bytes).
+pub const MAX_DATA_RESERVE_SIZE: u64 = 255u64
+/// Maximum NUL-terminated string byte length (`255` bytes excluding NUL).
+pub const MAX_STRING_SIZE: u64 = 255u64
+/// Maximum number of folders or files in a single cabinet (`65,535`).
+pub const MAX_NUM_FOLDERS: u64 = 65_535u64
+pub const MAX_NUM_FILES: u64 = 65_535u64
+/// Maximum uncompressed payload per `CFDATA` block (`32 KiB = 32,768` bytes).
+pub const MAX_UNCOMPRESSED_BLOCK_SIZE: u64 = 32_768u64
+
+/// `CFHEADER.flags` bit 0: preceding cabinet/disk names are present.
+pub const FLAG_PREV_CABINET: u16 = 0x0001u16
+/// `CFHEADER.flags` bit 1: succeeding cabinet/disk names are present.
+pub const FLAG_NEXT_CABINET: u16 = 0x0002u16
+/// `CFHEADER.flags` bit 2: header/folder/data reserve fields are present.
+pub const FLAG_RESERVE_PRESENT: u16 = 0x0004u16
+
+/// `CFFILE.attribs` bit: read-only file (`0x01`).
+pub const ATTR_RDONLY: u16 = 0x0001u16
+/// `CFFILE.attribs` bit: hidden file (`0x02`).
+pub const ATTR_HIDDEN: u16 = 0x0002u16
+/// `CFFILE.attribs` bit: system file (`0x04`).
+pub const ATTR_SYSTEM: u16 = 0x0004u16
+/// `CFFILE.attribs` bit: archive / modified since last backup (`0x20`).
+pub const ATTR_ARCH: u16 = 0x0020u16
+/// `CFFILE.attribs` bit: execute after extraction (`0x40`).
+pub const ATTR_EXEC: u16 = 0x0040u16
+/// `CFFILE.attribs` bit: filename is UTF-8 encoded (`0x80`).
+pub const ATTR_NAME_IS_UTF: u16 = 0x0080u16
+
+/// Mask isolating the low 4-bit compression method in `CFFOLDER.typeCompress`.
+pub const COMPRESS_TYPE_MASK: u16 = 0x000Fu16
+pub const CTYPE_NONE: u16 = 0u16
+pub const CTYPE_MSZIP: u16 = 1u16
+pub const CTYPE_QUANTUM: u16 = 2u16
+pub const CTYPE_LZX: u16 = 3u16
+
+/// Fixed size of the base `CFHEADER` record (`36` bytes).
+pub const CFHEADER_BASE_SIZE: u64 = 36u64
+/// Fixed size of the base `CFFOLDER` record (`8` bytes).
+pub const CFFOLDER_BASE_SIZE: u64 = 8u64
+/// Fixed size of the base `CFFILE` record (`16` bytes, before NUL-terminated name).
+pub const CFFILE_BASE_SIZE: u64 = 16u64
+/// Fixed size of the base `CFDATA` header (`8` bytes, before reserve + payload).
+pub const CFDATA_BASE_SIZE: u64 = 8u64
+
+/// Zero-copy byte range `[start .. start + len)` referencing an archive buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+/// Construct a `ByteSpan`.
+@inline(always)
+pub fn ByteSpan.new(start: u64, len: u64) -> ByteSpan {
+    ByteSpan { start, len }
+}
+
+/// Empty `ByteSpan` at offset `0`.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+/// Return the borrowed subslice of `buf` denoted by `span`.
+@inline(always)
+pub fn ByteSpan.slice(span: ByteSpan, buf: [u8]) -> [u8] {
+    buf[span.start..span.start + span.len]
+}
+
+/// MS-CAB folder compression scheme parsed from `CFFOLDER.typeCompress`.
+@derive(Copy, Eq, Show)
+pub enum CompressionType {
+    /// Uncompressed (`0x0000`).
+    None
+    /// MSZIP / RFC 1951 DEFLATE with `"CK"` framing (`0x0001`).
+    MsZip
+    /// Quantum compression (`0x0002`, `level` in `1..=7`, `memory` in `10..=21`).
+    Quantum { pub level: u16, pub memory: u16 }
+    /// LZX compression (`0x0003`, `window_bits` in `15..=25` for 32 KiB..32 MiB).
+    Lzx { pub window_bits: u16 }
+}
+
+/// Decode `CFFOLDER.typeCompress` bitfield into a validated `CompressionType`.
+@inline(always)
+pub fn CompressionType.from_bitfield(bits: u16) -> CompressionType fails { CabError } {
+    let kind: u16 = bits & COMPRESS_TYPE_MASK
+    if kind == CTYPE_NONE {
+        .None
+    } else if kind == CTYPE_MSZIP {
+        .MsZip
+    } else if kind == CTYPE_QUANTUM {
+        let level: u16 = (bits & 0x00F0u16) >> 4u16
+        let memory: u16 = (bits & 0x1F00u16) >> 8u16
+        if level < 1u16 || level > 7u16 || memory < 10u16 || memory > 21u16 {
+            fail .InvalidCompressionType { bits }
+        }
+        .Quantum { level, memory }
+    } else if kind == CTYPE_LZX {
+        let window_bits: u16 = (bits & 0x1F00u16) >> 8u16
+        if window_bits < 15u16 || window_bits > 25u16 {
+            fail .InvalidCompressionType { bits }
+        }
+        .Lzx { window_bits }
+    } else {
+        fail .InvalidCompressionType { bits }
+    }
+}
+
+/// Encode a `CompressionType` back into the `CFFOLDER.typeCompress` wire bitfield.
+@inline(always)
+pub fn CompressionType.to_bitfield(c: CompressionType) -> u16 {
+    match c {
+        .None => CTYPE_NONE,
+        .MsZip => CTYPE_MSZIP,
+        .Quantum { level, memory } => {
+            let lv: u16 = if level < 1u16 { 1u16 } else if level > 7u16 { 7u16 } else { level }
+            let mem: u16 = if memory < 10u16 { 10u16 } else if memory > 21u16 { 21u16 } else { memory }
+            CTYPE_QUANTUM | (lv << 4u16) | (mem << 8u16)
+        },
+        .Lzx { window_bits } => {
+            let wb: u16 = if window_bits < 15u16 { 15u16 } else if window_bits > 25u16 { 25u16 } else { window_bits }
+            CTYPE_LZX | (wb << 8u16)
+        },
+    }
+}
+
+/// MS-DOS packed date & time decoded from `CFFILE.date` and `CFFILE.time`.
+@derive(Copy, Eq, Show)
+pub struct DosDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// Return true if `year` is a Gregorian leap year.
+@inline(always)
+priv fn is_leap_year(year: u16) -> bool {
+    (year % 4u16 == 0u16 && year % 100u16 != 0u16) || (year % 400u16 == 0u16)
+}
+
+/// Return the number of calendar days in `(year, month)` (`month` in `1..=12`), or `0` if invalid.
+@inline(always)
+priv fn days_in_month(year: u16, month: u8) -> u8 {
+    if month == 1u8 || month == 3u8 || month == 5u8 || month == 7u8
+        || month == 8u8 || month == 10u8 || month == 12u8
+    {
+        31u8
+    } else if month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8 {
+        30u8
+    } else if month == 2u8 {
+        if is_leap_year(year) { 29u8 } else { 28u8 }
+    } else {
+        0u8
+    }
+}
+
+/// Decode MS-DOS packed `(date, time)` bitfields into a validated `DosDateTime`,
+/// returning `.None` if any calendar or clock component is invalid (matches `rust-cab`).
+pub fn DosDateTime.from_bits(date: u16, time: u16) -> Option<DosDateTime> {
+    let year: u16 = (date >> 9u16) + 1980u16
+    let month: u8 = ((date >> 5u16) & 0x000Fu16).to_u8()
+    let day: u8 = (date & 0x001Fu16).to_u8()
+    let max_day: u8 = days_in_month(year, month)
+    if max_day == 0u8 || day == 0u8 || day > max_day {
+        return .None
+    }
+    let hour: u8 = (time >> 11u16).to_u8()
+    let minute: u8 = ((time >> 5u16) & 0x003Fu16).to_u8()
+    let second: u8 = (time & 0x001Fu16).to_u8() * 2u8
+    if hour > 23u8 || minute > 59u8 || second > 58u8 {
+        return .None
+    }
+    .Some(DosDateTime { year, month, day, hour, minute, second })
+}
+
+/// Encode a `DosDateTime` into MS-DOS packed `(date, time)` bitfields.
+///
+/// Clamps years to `1980..=2107` and rounds odd seconds up to the next even second
+/// (carrying across minute/hour/day/month/year boundaries), matching `rust-cab/src/datetime.rs`.
+pub fn DosDateTime.to_bits(dt: DosDateTime) -> (u16, u16) {
+    if dt.year < 1980u16 {
+        return (0x0021u16, 0x0000u16)
+    }
+    if dt.year > 2107u16 {
+        return (0xFF9Fu16, 0xBF7Du16)
+    }
+    let y: u16 = dt.year
+    let mo: u8 = dt.month
+    let d: u8 = dt.day
+    let h: u8 = dt.hour
+    let mi: u8 = dt.minute
+    let s: u8 = dt.second
+
+    if (s & 1u8) != 0u8 {
+        s += 1u8
+        if s >= 60u8 {
+            s = 0u8
+            mi += 1u8
+            if mi >= 60u8 {
+                mi = 0u8
+                h += 1u8
+                if h >= 24u8 {
+                    h = 0u8
+                    d += 1u8
+                    let md: u8 = days_in_month(y, mo)
+                    if d > md {
+                        d = 1u8
+                        mo += 1u8
+                        if mo > 12u8 {
+                            mo = 1u8
+                            y += 1u16
+                            if y > 2107u16 {
+                                return (0xFF9Fu16, 0xBF7Du16)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let date_bits: u16 = ((y - 1980u16) << 9u16) | (mo.to_u16() << 5u16) | d.to_u16()
+    let time_bits: u16 = (h.to_u16() << 11u16) | (mi.to_u16() << 5u16) | (s.to_u16() >> 1u16)
+    (date_bits, time_bits)
+}
+
+/// Parse a NUL-terminated string starting at `offset` in `buf` (at most `MAX_STRING_SIZE` bytes).
+/// Returns `(content_span, offset_after_nul)` without allocating.
+@inline(always)
+pub fn parse_nul_string(buf: [u8], offset: u64) -> (ByteSpan, u64) fails { CabError } {
+    let n: u64 = buf.len()
+    if offset >= n {
+        fail .UnexpectedEof { offset, needed: 1u64, available: 0u64 }
+    }
+    let max_end: u64 = offset + MAX_STRING_SIZE + 1u64
+    let limit: u64 = if max_end < n { max_end } else { n }
+    let p: u64 = offset
+    while p < limit {
+        if buf[p] == 0u8 {
+            return (ByteSpan.new(offset, p - offset), p + 1u64)
+        }
+        p += 1u64
+    }
+    if limit < n {
+        // Exceeded 255 bytes without seeing NUL
+        fail .InvalidString { offset }
+    }
+    fail .UnexpectedEof { offset, needed: 1u64, available: n - offset }
+}
+
+/// Parsed MS-CAB `CFHEADER` record (zero-copy).
+@derive(Eq, Show)
+pub struct CabinetHeader {
+    pub cb_cabinet: u32
+    pub coff_files: u32
+    pub version_minor: u8
+    pub version_major: u8
+    pub num_folders: u16
+    pub num_files: u16
+    pub flags: u16
+    pub set_id: u16
+    pub i_cabinet: u16
+    pub header_reserve_size: u16
+    pub folder_reserve_size: u8
+    pub data_reserve_size: u8
+    pub header_reserve: ByteSpan
+    pub has_prev: bool
+    pub prev_cabinet: ByteSpan
+    pub prev_disk: ByteSpan
+    pub has_next: bool
+    pub next_cabinet: ByteSpan
+    pub next_disk: ByteSpan
+    /// Exact byte offset in the archive where the first `CFFOLDER` entry begins.
+    pub folders_offset: u64
+}
+
+/// Parse and validate `CFHEADER` (plus optional reserve data and prev/next names) from `buf`
+/// using zero heap allocations.
+pub fn CabinetHeader.parse(buf: [u8]) -> CabinetHeader fails { CabError } {
+    let n: u64 = buf.len()
+    if n < CFHEADER_BASE_SIZE {
+        fail .UnexpectedEof { offset: 0u64, needed: CFHEADER_BASE_SIZE, available: n }
+    }
+    let sig: u32 = std.bytes.load_u32_le(buf, 0u64)
+    if sig != FILE_SIGNATURE {
+        fail .InvalidSignature { offset: 0u64 }
+    }
+    let cb_cabinet: u32 = std.bytes.load_u32_le(buf, 8u64)
+    if cb_cabinet > MAX_TOTAL_CAB_SIZE || cb_cabinet.to_u64() > n {
+        fail .InvalidCabinetSize { declared: cb_cabinet, actual: n }
+    }
+    let coff_files: u32 = std.bytes.load_u32_le(buf, 16u64)
+    let version_minor: u8 = buf[24u64]
+    let version_major: u8 = buf[25u64]
+    if version_major > VERSION_MAJOR
+        || (version_major == VERSION_MAJOR && version_minor > VERSION_MINOR)
+    {
+        fail .UnsupportedVersion { major: version_major, minor: version_minor }
+    }
+    let num_folders: u16 = std.bytes.load_u16_le(buf, 26u64)
+    let num_files: u16 = std.bytes.load_u16_le(buf, 28u64)
+    let flags: u16 = std.bytes.load_u16_le(buf, 30u64)
+    let set_id: u16 = std.bytes.load_u16_le(buf, 32u64)
+    let i_cabinet: u16 = std.bytes.load_u16_le(buf, 34u64)
+
+    let pos: u64 = CFHEADER_BASE_SIZE
+    let header_reserve_size: u16 = 0u16
+    let folder_reserve_size: u8 = 0u8
+    let data_reserve_size: u8 = 0u8
+    let header_reserve: ByteSpan = ByteSpan.empty()
+
+    if (flags & FLAG_RESERVE_PRESENT) != 0u16 {
+        if n - pos < 4u64 {
+            fail .UnexpectedEof { offset: pos, needed: 4u64, available: n - pos }
+        }
+        header_reserve_size = std.bytes.load_u16_le(buf, pos)
+        folder_reserve_size = buf[pos + 2u64]
+        data_reserve_size = buf[pos + 3u64]
+        pos += 4u64
+        let hres: u64 = header_reserve_size.to_u64()
+        if hres > n - pos {
+            fail .UnexpectedEof { offset: pos, needed: hres, available: n - pos }
+        }
+        header_reserve = ByteSpan.new(pos, hres)
+        pos += hres
+    }
+
+    let has_prev: bool = (flags & FLAG_PREV_CABINET) != 0u16
+    let prev_cabinet: ByteSpan = ByteSpan.empty()
+    let prev_disk: ByteSpan = ByteSpan.empty()
+    if has_prev {
+        let r1: (ByteSpan, u64) = parse_nul_string(buf, pos)?
+        prev_cabinet = r1.0
+        pos = r1.1
+        let r2: (ByteSpan, u64) = parse_nul_string(buf, pos)?
+        prev_disk = r2.0
+        pos = r2.1
+    }
+
+    let has_next: bool = (flags & FLAG_NEXT_CABINET) != 0u16
+    let next_cabinet: ByteSpan = ByteSpan.empty()
+    let next_disk: ByteSpan = ByteSpan.empty()
+    if has_next {
+        let r1: (ByteSpan, u64) = parse_nul_string(buf, pos)?
+        next_cabinet = r1.0
+        pos = r1.1
+        let r2: (ByteSpan, u64) = parse_nul_string(buf, pos)?
+        next_disk = r2.0
+        pos = r2.1
+    }
+
+    // Validate folder table bounds and coff_files bounds up front.
+    let folder_stride: u64 = CFFOLDER_BASE_SIZE + folder_reserve_size.to_u64()
+    let folder_table_bytes: u64 = num_folders.to_u64() * folder_stride
+    if folder_table_bytes > n - pos {
+        fail .UnexpectedEof { offset: pos, needed: folder_table_bytes, available: n - pos }
+    }
+    if coff_files.to_u64() > n {
+        fail .UnexpectedEof { offset: coff_files.to_u64(), needed: 0u64, available: n }
+    }
+
+    CabinetHeader {
+        cb_cabinet,
+        coff_files,
+        version_minor,
+        version_major,
+        num_folders,
+        num_files,
+        flags,
+        set_id,
+        i_cabinet,
+        header_reserve_size,
+        folder_reserve_size,
+        data_reserve_size,
+        header_reserve,
+        has_prev,
+        prev_cabinet,
+        prev_disk,
+        has_next,
+        next_cabinet,
+        next_disk,
+        folders_offset: pos,
+    }
+}
+
+/// Parsed MS-CAB `CFFOLDER` entry (zero-copy, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct FolderEntry {
+    pub coff_cab_start: u32
+    pub num_cfdata: u16
+    pub compression: CompressionType
+    pub compression_raw: u16
+    pub reserve: ByteSpan
+}
+
+/// Parse one `CFFOLDER` entry at `offset` in `buf`. Returns `(entry, next_offset)`.
+@inline(always)
+pub fn parse_folder_entry(
+    buf: [u8],
+    offset: u64,
+    folder_reserve_size: u8,
+) -> (FolderEntry, u64) fails { CabError } {
+    let n: u64 = buf.len()
+    let need: u64 = CFFOLDER_BASE_SIZE + folder_reserve_size.to_u64()
+    if offset > n || need > n - offset {
+        let avail: u64 = if offset <= n { n - offset } else { 0u64 }
+        fail .UnexpectedEof { offset, needed: need, available: avail }
+    }
+    let coff_cab_start: u32 = std.bytes.load_u32_le(buf, offset)
+    let num_cfdata: u16 = std.bytes.load_u16_le(buf, offset + 4u64)
+    let compression_raw: u16 = std.bytes.load_u16_le(buf, offset + 6u64)
+    let compression: CompressionType = CompressionType.from_bitfield(compression_raw)?
+    let reserve: ByteSpan = ByteSpan.new(offset + CFFOLDER_BASE_SIZE, folder_reserve_size.to_u64())
+    let entry: FolderEntry = FolderEntry {
+        coff_cab_start,
+        num_cfdata,
+        compression,
+        compression_raw,
+        reserve,
+    }
+    (entry, offset + need)
+}
+
+/// Parsed MS-CAB `CFFILE` entry (zero-copy, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct FileEntry {
+    pub uncompressed_size: u32
+    pub folder_offset: u32
+    pub folder_index: u16
+    pub date: u16
+    pub time: u16
+    pub attributes: u16
+    pub name: ByteSpan
+}
+
+/// Return the raw filename byte slice from `buf`.
+@inline(always)
+pub fn FileEntry.name_bytes(f: FileEntry, buf: [u8]) -> [u8] {
+    f.name.slice(buf)
+}
+
+/// Decode `CFFILE.date` and `CFFILE.time` as a validated `DosDateTime`.
+@inline(always)
+pub fn FileEntry.datetime(f: FileEntry) -> Option<DosDateTime> {
+    DosDateTime.from_bits(f.date, f.time)
+}
+
+@inline(always)
+pub fn FileEntry.is_read_only(f: FileEntry) -> bool {
+    (f.attributes & ATTR_RDONLY) != 0u16
+}
+
+@inline(always)
+pub fn FileEntry.is_hidden(f: FileEntry) -> bool {
+    (f.attributes & ATTR_HIDDEN) != 0u16
+}
+
+@inline(always)
+pub fn FileEntry.is_system(f: FileEntry) -> bool {
+    (f.attributes & ATTR_SYSTEM) != 0u16
+}
+
+@inline(always)
+pub fn FileEntry.is_archive(f: FileEntry) -> bool {
+    (f.attributes & ATTR_ARCH) != 0u16
+}
+
+@inline(always)
+pub fn FileEntry.is_exec(f: FileEntry) -> bool {
+    (f.attributes & ATTR_EXEC) != 0u16
+}
+
+@inline(always)
+pub fn FileEntry.is_name_utf(f: FileEntry) -> bool {
+    (f.attributes & ATTR_NAME_IS_UTF) != 0u16
+}
+
+/// Return the 6 canonical MS-CAB attribute flags (`RDONLY | HIDDEN | SYSTEM | ARCH | EXEC | NAME_IS_UTF`).
+@inline(always)
+pub fn FileEntry.canonical_attributes(f: FileEntry) -> u16 {
+    f.attributes & 0x00E7u16
+}
+
+/// Parse one `CFFILE` entry at `offset` in `buf`. Returns `(entry, next_offset)`.
+@inline(always)
+pub fn parse_file_entry(
+    buf: [u8],
+    offset: u64,
+    num_folders: u16,
+) -> (FileEntry, u64) fails { CabError } {
+    let n: u64 = buf.len()
+    if offset > n || CFFILE_BASE_SIZE > n - offset {
+        let avail: u64 = if offset <= n { n - offset } else { 0u64 }
+        fail .UnexpectedEof { offset, needed: CFFILE_BASE_SIZE, available: avail }
+    }
+    let uncompressed_size: u32 = std.bytes.load_u32_le(buf, offset)
+    let folder_offset: u32 = std.bytes.load_u32_le(buf, offset + 4u64)
+    let folder_index: u16 = std.bytes.load_u16_le(buf, offset + 8u64)
+    if folder_index >= num_folders {
+        fail .FolderIndexOutOfBounds { folder_index, num_folders }
+    }
+    let date: u16 = std.bytes.load_u16_le(buf, offset + 10u64)
+    let time: u16 = std.bytes.load_u16_le(buf, offset + 12u64)
+    let attributes: u16 = std.bytes.load_u16_le(buf, offset + 14u64)
+    let name_res: (ByteSpan, u64) = parse_nul_string(buf, offset + CFFILE_BASE_SIZE)?
+    let entry: FileEntry = FileEntry {
+        uncompressed_size,
+        folder_offset,
+        folder_index,
+        date,
+        time,
+        attributes,
+        name: name_res.0,
+    }
+    (entry, name_res.1)
+}
+
+/// Parsed MS-CAB `CFDATA` block header + reserve & payload spans (zero-copy, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DataBlockHeader {
+    pub csum: u32
+    pub cb_data: u16
+    pub cb_uncomp: u16
+    pub reserve: ByteSpan
+    pub payload: ByteSpan
+    pub next_offset: u64
+}
+
+/// Parse one `CFDATA` block header + reserve + payload bounds at `offset` in `buf`.
+///
+/// Enforces the MS-CAB anti-zip-bomb invariant `cb_uncomp <= 32768` and verifies that
+/// the full `reserve` and `payload` slices lie within `buf`.
+@inline(always)
+pub fn parse_data_block(
+    buf: [u8],
+    offset: u64,
+    data_reserve_size: u8,
+    block_index: u64,
+) -> DataBlockHeader fails { CabError } {
+    let n: u64 = buf.len()
+    let hdr_len: u64 = CFDATA_BASE_SIZE + data_reserve_size.to_u64()
+    if offset > n || hdr_len > n - offset {
+        let avail: u64 = if offset <= n { n - offset } else { 0u64 }
+        fail .UnexpectedEof { offset, needed: hdr_len, available: avail }
+    }
+    let csum: u32 = std.bytes.load_u32_le(buf, offset)
+    let cb_data: u16 = std.bytes.load_u16_le(buf, offset + 4u64)
+    let cb_uncomp: u16 = std.bytes.load_u16_le(buf, offset + 6u64)
+    if cb_uncomp.to_u64() > MAX_UNCOMPRESSED_BLOCK_SIZE {
+        fail .InvalidDataBlockSize { block_index, cb_data, cb_uncomp }
+    }
+    let payload_off: u64 = offset + hdr_len
+    let cdata_len: u64 = cb_data.to_u64()
+    if cdata_len > n - payload_off {
+        fail .UnexpectedEof { offset: payload_off, needed: cdata_len, available: n - payload_off }
+    }
+    DataBlockHeader {
+        csum,
+        cb_data,
+        cb_uncomp,
+        reserve: ByteSpan.new(offset + CFDATA_BASE_SIZE, data_reserve_size.to_u64()),
+        payload: ByteSpan.new(payload_off, cdata_len),
+        next_offset: payload_off + cdata_len,
+    }
+}
+
+/// Verify the `CFDATA` checksum if `blk.csum != 0` (per MS-CAB §3.4, `0` omits verification).
+@inline(always)
+pub fn verify_data_block_checksum(
+    buf: [u8],
+    blk: DataBlockHeader,
+    block_index: u64,
+) fails { CabError } {
+    if blk.csum != 0u32 {
+        let actual: u32 = cfdata_checksum(
+            blk.cb_data,
+            blk.cb_uncomp,
+            blk.reserve.slice(buf),
+            blk.payload.slice(buf),
+        )
+        if actual != blk.csum {
+            fail .ChecksumMismatch {
+                block_index,
+                expected: blk.csum,
+                actual,
+            }
+        }
+    }
+}
+
+/// Zero-allocation cursor iterating `CFFOLDER` entries from a parsed `CabinetHeader`.
+@derive(Copy, Eq, Show)
+pub struct FolderIter {
+    priv pos: u64
+    priv remaining: u16
+    priv folder_reserve_size: u8
+}
+
+/// Create a zero-allocation `FolderIter` from `hdr`.
+@inline(always)
+pub fn FolderIter.new(hdr: CabinetHeader) -> FolderIter {
+    FolderIter {
+        pos: hdr.folders_offset,
+        remaining: hdr.num_folders,
+        folder_reserve_size: hdr.folder_reserve_size,
+    }
+}
+
+/// Yield the next `FolderEntry` from `buf` without allocating.
+@inline(always)
+pub fn FolderIter.next(mut it: FolderIter, buf: [u8]) -> Option<FolderEntry> fails { CabError } {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let res: (FolderEntry, u64) = parse_folder_entry(buf, it.pos, it.folder_reserve_size)?
+    it.pos = res.1
+    it.remaining -= 1u16
+    .Some(res.0)
+}
+
+/// Return the folder at `index` directly in O(1) without allocating.
+@inline(always)
+pub fn get_folder_zero_alloc(
+    buf: [u8],
+    hdr: CabinetHeader,
+    index: u16,
+) -> FolderEntry fails { CabError } {
+    if index >= hdr.num_folders {
+        fail .FolderIndexOutOfBounds { folder_index: index, num_folders: hdr.num_folders }
+    }
+    let stride: u64 = CFFOLDER_BASE_SIZE + hdr.folder_reserve_size.to_u64()
+    let off: u64 = hdr.folders_offset + index.to_u64() * stride
+    let res: (FolderEntry, u64) = parse_folder_entry(buf, off, hdr.folder_reserve_size)?
+    res.0
+}
+
+/// Zero-allocation cursor iterating `CFFILE` entries from a parsed `CabinetHeader`.
+@derive(Copy, Eq, Show)
+pub struct FileIter {
+    priv pos: u64
+    priv remaining: u16
+    priv num_folders: u16
+}
+
+/// Create a zero-allocation `FileIter` from `hdr`.
+@inline(always)
+pub fn FileIter.new(hdr: CabinetHeader) -> FileIter {
+    FileIter {
+        pos: hdr.coff_files.to_u64(),
+        remaining: hdr.num_files,
+        num_folders: hdr.num_folders,
+    }
+}
+
+/// Yield the next `FileEntry` from `buf` without allocating.
+@inline(always)
+pub fn FileIter.next(mut it: FileIter, buf: [u8]) -> Option<FileEntry> fails { CabError } {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let res: (FileEntry, u64) = parse_file_entry(buf, it.pos, it.num_folders)?
+    it.pos = res.1
+    it.remaining -= 1u16
+    .Some(res.0)
+}
+
+/// Zero-allocation cursor iterating `CFDATA` blocks belonging to a `FolderEntry`.
+@derive(Copy, Eq, Show)
+pub struct DataBlockIter {
+    priv pos: u64
+    priv block_index: u64
+    priv total_blocks: u64
+    priv data_reserve_size: u8
+    priv cumulative_uncomp: u64
+}
+
+/// Create a zero-allocation `DataBlockIter` over `folder`.
+@inline(always)
+pub fn DataBlockIter.new(folder: FolderEntry, data_reserve_size: u8) -> DataBlockIter {
+    DataBlockIter {
+        pos: folder.coff_cab_start.to_u64(),
+        block_index: 0u64,
+        total_blocks: folder.num_cfdata.to_u64(),
+        data_reserve_size,
+        cumulative_uncomp: 0u64,
+    }
+}
+
+/// Yield the next `DataBlockHeader` from `buf` without allocating.
+@inline(always)
+pub fn DataBlockIter.next(
+    mut it: DataBlockIter,
+    buf: [u8],
+) -> Option<DataBlockHeader> fails { CabError } {
+    if it.block_index >= it.total_blocks {
+        return .None
+    }
+    let blk: DataBlockHeader = parse_data_block(
+        buf,
+        it.pos,
+        it.data_reserve_size,
+        it.block_index,
+    )?
+    it.pos = blk.next_offset
+    it.block_index += 1u64
+    it.cumulative_uncomp += blk.cb_uncomp.to_u64()
+    .Some(blk)
+}
+
+/// Compare two byte slices for exact equality (zero-allocation helper).
+@inline(always)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare a byte slice against a UTF-8 `str` for exact byte equality (zero-allocation helper).
+@inline(always)
+pub fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let n: u64 = a.len()
+    if n != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

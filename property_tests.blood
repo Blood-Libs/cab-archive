@@ -1,0 +1,302 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for MS-CAB header/folder/file
+/// parsing, `CSUMCompute`, DOS datetime conversion, and uncompressed (`None`) cabinet
+/// extraction, plus `std.Tape` property-based round-trip and zero-trap fuzz tests.
+namespace cab_archive
+
+@overflow(wrap)
+priv fn prop_fnv_fold(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * 0x0100_0000_01B3u64
+        i += 1u64
+    }
+    h
+}
+
+priv fn draw_tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_cab_name(mut t: std.Tape, idx: u64) -> Vec<u8> {
+    let len: u64 = 1u64 + t.pick(16u64)
+    let out: Vec<u8> = Vec.with_capacity_u8(len + 4u64)
+    // Unique prefix ensures distinct filenames within the cabinet
+    out.push((0x61u64 + (idx % 26u64)).to_u8())
+    out.push((0x30u64 + ((idx / 26u64) % 10u64)).to_u8())
+    out.push(0x5Fu8)
+    let i: u64 = 0u64
+    while i < len {
+        let pick: u64 = t.pick(38u64)
+        let ch: u8 = if pick < 26u64 {
+            (0x61u64 + pick).to_u8()
+        } else if pick < 36u64 {
+            (0x30u64 + (pick - 26u64)).to_u8()
+        } else if pick == 36u64 {
+            0x2Eu8 // '.'
+        } else {
+            0x2Fu8 // '/'
+        }
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_inspect_and_read_none_cab(buf: [u8]) -> u64 fails { CabError } {
+    let hdr: CabinetHeader = CabinetHeader.parse(buf)?
+    let acc: u64 = hdr.cb_cabinet.to_u64()
+        ^ hdr.num_folders.to_u64()
+        ^ hdr.num_files.to_u64()
+        ^ hdr.set_id.to_u64()
+
+    // Walk all CFFOLDERs zero-alloc
+    let foit: FolderIter = FolderIter.new(hdr)
+    loop {
+        match foit.next(buf)? {
+            .Some(fe) => {
+                acc = acc ^ fe.coff_cab_start.to_u64() ^ fe.num_cfdata.to_u64()
+                let bit: DataBlockIter = DataBlockIter.new(fe, hdr.data_reserve_size)
+                let bidx: u64 = 0u64
+                loop {
+                    match bit.next(buf)? {
+                        .Some(blk) => {
+                            verify_data_block_checksum(buf, blk, bidx)?
+                            acc = acc ^ blk.csum.to_u64() ^ blk.cb_uncomp.to_u64()
+                            bidx += 1u64
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+
+    // Walk all CFFILEs zero-alloc and read single-block None files zero-alloc
+    let flit: FileIter = FileIter.new(hdr)
+    loop {
+        match flit.next(buf)? {
+            .Some(file) => {
+                acc = prop_fnv_fold(acc, file.name.slice(buf))
+                if file.uncompressed_size <= 32_768u32 && file.folder_offset == 0u32 {
+                    let direct: [u8] = read_none_file_single_block_zero_alloc(buf, hdr, file)?
+                    acc = prop_fnv_fold(acc, direct)
+                }
+            },
+            .None => break,
+        }
+    }
+
+    // Full multi-block None cabinet walk zero-alloc
+    let walked: (u64, u64) = walk_none_cabinet_zero_alloc(buf, acc, prop_fnv_fold)?
+    walked.0 ^ walked.1
+}
+
+test "budget_zero_alloc_full_none_cabinet_parse_verify_and_read" {
+    let w: CabinetWriter = CabinetWriter.new()
+    w.set_cabinet_id(0x1337u16, 0u16)
+    w.set_header_reserve([0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])?
+    let f0: u16 = w.add_folder(.None)?
+    let f1: u16 = w.add_folder(.None)?
+
+    let p0: Vec<u8> = std.bytes.of_str("zero-alloc-file-alpha")
+    let p1: Vec<u8> = std.bytes.of_str("zero-alloc-file-beta-longer-payload-0123456789")
+    let big: Vec<u8> = Vec.filled<u8>(36_000u64, 0x4Du8) // crosses 2 CFDATA blocks!
+    w.add_file(f0, "alpha.txt", p0.view_of())?
+    w.add_file(f0, "beta.txt", p1.view_of())?
+    w.add_file(f1, "multi_block.bin", big.view_of())?
+
+    let cab: Vec<u8> = w.finish()?
+    let digest: u64 = zero_alloc_inspect_and_read_none_cab(cab.view_of())?
+    assert digest != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_checksum_and_datetime(data: [u8]) -> u64 {
+    let cs1: u32 = csum_compute(data, 0x1234_5678u32)
+    let c: Checksum = Checksum.with_seed(0x1234_5678u32)
+    let mid: u64 = data.len() / 2u64
+    c.update(data[0u64..mid])
+    c.update(data[mid..data.len()])
+    let cs2: u32 = c.value()
+    let dt: DosDateTime = DosDateTime {
+        year: 2026u16, month: 12u8, day: 31u8, hour: 5u8, minute: 30u8, second: 42u8,
+    }
+    let bits: (u16, u16) = DosDateTime.to_bits(dt)
+    let ok_dt: u64 = match DosDateTime.from_bits(bits.0, bits.1) {
+        .Some(v) => v.year.to_u64(),
+        .None => 0u64,
+    }
+    (cs1 ^ cs2).to_u64() | (ok_dt << 32u64)
+}
+
+test "budget_zero_alloc_checksum_and_dos_datetime" {
+    let sample: Vec<u8> = std.bytes.of_str("MS-CAB zero-allocation proof payload with odd tail length!")
+    let res: u64 = zero_alloc_checksum_and_datetime(sample.view_of())
+    assert (res & 0xFFFF_FFFFu64) == 0u64 // cs1 == cs2
+    assert (res >> 32u64) == 2026u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property-Based Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "prop_csum_arbitrary_split_invariance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let iter: u64 = 0u64
+    while iter < 32u64 {
+        let data: Vec<u8> = draw_tape_bytes(mut t, 96u64)
+        let dv: [u8] = data.view_of()
+        let oneshot: u32 = csum_compute(dv, 0u32)
+
+        let c: Checksum = Checksum.new()
+        let pos: u64 = 0u64
+        while pos < dv.len() {
+            let step: u64 = 1u64 + t.pick(11u64)
+            let end: u64 = if pos + step > dv.len() { dv.len() } else { pos + step }
+            c.update(dv[pos..end])
+            pos = end
+        }
+        assert c.value() == oneshot
+        iter += 1u64
+    }
+}
+
+test "prop_none_and_mszip_cabinet_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let round: u64 = 0u64
+    while round < 10u64 {
+        let w: CabinetWriter = CabinetWriter.new()
+        w.set_cabinet_id(t.pick(65_536u64).to_u16(), t.pick(8u64).to_u16())
+
+        let use_mszip: bool = (round & 1u64) == 1u64
+        let comp: CompressionType = if use_mszip { .MsZip } else { .None }
+        let nfolders: u64 = 1u64 + t.pick(2u64)
+
+        let exp_names: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let exp_bodies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+        let fi: u64 = 0u64
+        let global_idx: u64 = 0u64
+        while fi < nfolders {
+            let fidx: u16 = w.add_folder(comp)?
+            let nfiles: u64 = 1u64 + t.pick(4u64)
+            let j: u64 = 0u64
+            while j < nfiles {
+                let nm: Vec<u8> = draw_cab_name(mut t, global_idx)
+                let body: Vec<u8> = draw_tape_bytes(mut t, 256u64)
+                // Sometimes repeat a short slice to exercise LZ77 matches in MsZip
+                if use_mszip && body.len() > 8u64 {
+                    let r: u64 = 0u64
+                    while r < 24u64 {
+                        body.push(body[r % 8u64])
+                        r += 1u64
+                    }
+                }
+                let spec: WriterFileSpec = WriterFileSpec.new(nm.view_of(), body.view_of())
+                w.add_file_spec(fidx, move spec)?
+                exp_names.push(move nm)
+                exp_bodies.push(move body)
+                global_idx += 1u64
+                j += 1u64
+            }
+            fi += 1u64
+        }
+
+        let cab: Vec<u8> = w.finish()?
+        let cv: [u8] = cab.view_of()
+        let reader: CabinetReader = CabinetReader.open(cv)?
+        assert reader.cabinet.files.len() == exp_names.len()
+
+        let k: u64 = 0u64
+        while k < exp_names.len() {
+            let got: Vec<u8> = reader.read_file_bytes(cv, exp_names[k].view_of())?
+            assert bytes_eq(got.view_of(), exp_bodies[k].view_of())
+            k += 1u64
+        }
+
+        if !use_mszip {
+            let walked: (u64, u64) = walk_none_cabinet_zero_alloc(cv, 0u64, prop_fnv_fold)?
+            assert walked.1 == exp_names.len()
+        }
+
+        round += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Test on Arbitrary Bytes (Header, Reader, MSZIP)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let decomp: MsZipDecompressor = MsZipDecompressor.new()
+    let completed: u64 = 0u64
+
+    while completed < 64u64 {
+        let raw: Vec<u8> = draw_tape_bytes(mut t, 256u64)
+        let mode: u64 = t.pick(4u64)
+
+        if mode == 1u64 && raw.len() >= 36u64 {
+            // Force valid "MSCF" magic + plausible version 1.3 + cb_cabinet == raw.len()
+            raw[0u64] = 0x4Du8
+            raw[1u64] = 0x53u8
+            raw[2u64] = 0x43u8
+            raw[3u64] = 0x46u8
+            let rl: u32 = raw.len().to_u32()
+            raw[8u64] = (rl & 0xFFu32).to_u8()
+            raw[9u64] = ((rl >> 8u32) & 0xFFu32).to_u8()
+            raw[10u64] = 0u8
+            raw[11u64] = 0u8
+            raw[24u64] = 3u8
+            raw[25u64] = 1u8
+        } else if mode == 2u64 && raw.len() >= 4u64 {
+            // Force valid MSZIP "CK" signature to deeply fuzz RFC 1951 Huffman & LZ77 decoder
+            raw[0u64] = MSZIP_SIG_0
+            raw[1u64] = MSZIP_SIG_1
+        }
+
+        let rv: [u8] = raw.view_of()
+
+        // 1. Exercise zero-alloc header & walker (must never trap)
+        let _ = try CabinetHeader.parse(rv)
+        let _ = try walk_none_cabinet_zero_alloc(rv, 0u64, prop_fnv_fold)
+
+        // 2. Exercise full CabinetReader (must never trap)
+        let r_open: Result<CabinetReader, CabError> = try CabinetReader.open(rv)
+        if r_open is .Ok(rdr0) {
+            let rdr: CabinetReader = rdr0
+            let limit: u64 = if rdr.cabinet.files.len() > 8u64 { 8u64 } else { rdr.cabinet.files.len() }
+            let fi: u64 = 0u64
+            while fi < limit {
+                let fe: FileEntry = rdr.cabinet.files[fi]
+                let _ = try rdr.read_file_entry(rv, fe)
+                fi += 1u64
+            }
+        }
+
+        // 3. Exercise MSZIP decompressor directly on raw bytes (must never trap)
+        decomp.reset()
+        let exp_sz: u64 = t.pick(512u64)
+        let _ = try decomp.decompress_block_in_place(rv, exp_sz)
+
+        completed += 1u64
+    }
+    assert completed == 64u64
+}

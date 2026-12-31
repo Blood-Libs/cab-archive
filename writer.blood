@@ -1,0 +1,494 @@
+/// Canonical MS-CAB v1.3 archive writer (`CabinetWriter`).
+///
+/// Builds compliant Microsoft Cabinet (`.cab`) byte streams supporting:
+/// - Multiple folders with `CompressionType.None` or `CompressionType.MsZip`.
+/// - Multiple solid-compressed files per folder (automatically chunked into
+///   `<= 32,768`-byte `CFDATA` blocks with persistent 32 KiB MSZIP sliding dictionary).
+/// - Exact MS-CAB §3.4 `CSUMCompute` 32-bit XOR checksums on every `CFDATA` block.
+/// - MS-DOS packed dates/times, attributes (`RDONLY`, `HIDDEN`, `SYSTEM`, `ARCH`,
+///   `EXEC`, automatic `NAME_IS_UTF` for non-ASCII filenames), `set_id`, `i_cabinet`,
+///   and optional header/folder/data reserve regions (`FLAG_RESERVE_PRESENT`).
+namespace cab_archive
+
+/// Specification for a single file added to a `CabinetWriter` folder.
+pub struct WriterFileSpec {
+    pub name: Vec<u8>
+    pub data: Vec<u8>
+    pub date: u16
+    pub time: u16
+    pub attributes: u16
+}
+
+/// Construct a `WriterFileSpec` with default attributes (`ATTR_ARCH`, plus
+/// `ATTR_NAME_IS_UTF` automatically enabled when `name` contains bytes `> 0x7F`)
+/// and default MS-DOS timestamp `2026-01-01 00:00:00`.
+pub fn WriterFileSpec.new(name: [u8], data: [u8]) -> WriterFileSpec {
+    let nvec: Vec<u8> = Vec.with_capacity_u8(name.len())
+    let has_non_ascii: bool = false
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name[i]
+        if b > 0x7Fu8 {
+            has_non_ascii = true
+        }
+        nvec.push(b)
+        i += 1u64
+    }
+    let dvec: Vec<u8> = Vec.with_capacity_u8(data.len())
+    let j: u64 = 0u64
+    while j < data.len() {
+        dvec.push(data[j])
+        j += 1u64
+    }
+    let attrs: u16 = if has_non_ascii { ATTR_ARCH | ATTR_NAME_IS_UTF } else { ATTR_ARCH }
+    let dt_bits: (u16, u16) = DosDateTime.to_bits(DosDateTime {
+        year: 2026u16,
+        month: 1u8,
+        day: 1u8,
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+    })
+    WriterFileSpec {
+        name: nvec,
+        data: dvec,
+        date: dt_bits.0,
+        time: dt_bits.1,
+        attributes: attrs,
+    }
+}
+
+/// Construct a `WriterFileSpec` from a UTF-8 `str` filename and raw `data`.
+pub fn WriterFileSpec.from_str(name: str, data: [u8]) -> WriterFileSpec {
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    WriterFileSpec.new(nb.view_of(), data)
+}
+
+/// Construct a `WriterFileSpec` with explicit `DosDateTime` and MS-DOS attribute flags.
+pub fn WriterFileSpec.with_meta(
+    name: [u8],
+    data: [u8],
+    dt: DosDateTime,
+    attributes: u16,
+) -> WriterFileSpec {
+    let spec: WriterFileSpec = WriterFileSpec.new(name, data)
+    let dt_bits: (u16, u16) = DosDateTime.to_bits(dt)
+    spec.date = dt_bits.0
+    spec.time = dt_bits.1
+    spec.attributes = attributes
+    spec
+}
+
+/// Specification for a single folder in a `CabinetWriter`.
+priv struct WriterFolderSpec {
+    priv compression: CompressionType
+    priv reserve: Vec<u8>
+    priv files: Vec<WriterFileSpec>
+}
+
+/// Encoded `CFDATA` block awaiting final serialization.
+priv struct EncodedBlock {
+    priv csum: u32
+    priv cb_data: u16
+    priv cb_uncomp: u16
+    priv payload: Vec<u8>
+}
+
+/// Canonical MS-CAB v1.3 archive writer.
+pub struct CabinetWriter {
+    pub set_id: u16
+    pub i_cabinet: u16
+    priv header_reserve: Vec<u8>
+    priv data_reserve_size: u8
+    priv folders: Vec<WriterFolderSpec>
+}
+
+/// Create a new empty `CabinetWriter`.
+pub fn CabinetWriter.new() -> CabinetWriter {
+    CabinetWriter {
+        set_id: 0u16,
+        i_cabinet: 0u16,
+        header_reserve: Vec.new<u8>(),
+        data_reserve_size: 0u8,
+        folders: Vec.new<WriterFolderSpec>(),
+    }
+}
+
+/// Set the cabinet set ID and index within the set.
+pub fn CabinetWriter.set_cabinet_id(mut w: CabinetWriter, set_id: u16, i_cabinet: u16) {
+    w.set_id = set_id
+    w.i_cabinet = i_cabinet
+}
+
+/// Set optional application-defined `CFHEADER` reserve bytes (`<= 60,000` bytes).
+pub fn CabinetWriter.set_header_reserve(
+    mut w: CabinetWriter,
+    reserve: [u8],
+) fails { CabError } {
+    if reserve.len() > MAX_HEADER_RESERVE_SIZE {
+        fail .InvalidWriterInput { value: reserve.len(), max: MAX_HEADER_RESERVE_SIZE }
+    }
+    let v: Vec<u8> = Vec.with_capacity_u8(reserve.len())
+    let i: u64 = 0u64
+    while i < reserve.len() {
+        v.push(reserve[i])
+        i += 1u64
+    }
+    w.header_reserve = v
+}
+
+/// Set optional per-`CFDATA` reserve byte length (`0..=255`, zero-filled in emitted blocks).
+pub fn CabinetWriter.set_data_reserve_size(mut w: CabinetWriter, size: u8) {
+    w.data_reserve_size = size
+}
+
+/// Add a new folder using `compression` (`CompressionType.None` or `CompressionType.MsZip`)
+/// and return its zero-based folder index.
+pub fn CabinetWriter.add_folder(
+    mut w: CabinetWriter,
+    compression: CompressionType,
+) -> u16 fails { CabError } {
+    w.add_folder_with_reserve(compression, [])?
+}
+
+/// Add a new folder with optional per-folder reserve bytes (`<= 255` bytes) and return
+/// its zero-based folder index.
+pub fn CabinetWriter.add_folder_with_reserve(
+    mut w: CabinetWriter,
+    compression: CompressionType,
+    reserve: [u8],
+) -> u16 fails { CabError } {
+    match compression {
+        .None | .MsZip => {},
+        .Quantum { .. } | .Lzx { .. } => {
+            fail .UnsupportedCompression { compression }
+        },
+    }
+    if w.folders.len() >= MAX_NUM_FOLDERS {
+        fail .InvalidWriterInput { value: w.folders.len() + 1u64, max: MAX_NUM_FOLDERS }
+    }
+    if reserve.len() > MAX_FOLDER_RESERVE_SIZE {
+        fail .InvalidWriterInput { value: reserve.len(), max: MAX_FOLDER_RESERVE_SIZE }
+    }
+    let rvec: Vec<u8> = Vec.with_capacity_u8(reserve.len())
+    let i: u64 = 0u64
+    while i < reserve.len() {
+        rvec.push(reserve[i])
+        i += 1u64
+    }
+    let idx: u16 = w.folders.len().to_u16()
+    w.folders.push(WriterFolderSpec {
+        compression,
+        reserve: rvec,
+        files: Vec.new<WriterFileSpec>(),
+    })
+    idx
+}
+
+/// Append a `WriterFileSpec` to folder `folder_idx`.
+pub fn CabinetWriter.add_file_spec(
+    mut w: CabinetWriter,
+    folder_idx: u16,
+    move spec: WriterFileSpec,
+) fails { CabError } {
+    if folder_idx.to_u64() >= w.folders.len() {
+        fail .FolderIndexOutOfBounds {
+            folder_index: folder_idx,
+            num_folders: w.folders.len().to_u16(),
+        }
+    }
+    let nlen: u64 = spec.name.len()
+    if nlen == 0u64 || nlen > MAX_STRING_SIZE {
+        fail .InvalidWriterInput { value: nlen, max: MAX_STRING_SIZE }
+    }
+    // Reject embedded NUL bytes in filenames.
+    let i: u64 = 0u64
+    while i < nlen {
+        if spec.name[i] == 0u8 {
+            fail .InvalidString { offset: i }
+        }
+        i += 1u64
+    }
+    w.folders[folder_idx.to_u64()].files.push(move spec)
+}
+
+/// Convenience helper: add a file with UTF-8 `name` and raw `data` to `folder_idx`.
+pub fn CabinetWriter.add_file(
+    mut w: CabinetWriter,
+    folder_idx: u16,
+    name: str,
+    data: [u8],
+) fails { CabError } {
+    let spec: WriterFileSpec = WriterFileSpec.from_str(name, data)
+    w.add_file_spec(folder_idx, move spec)?
+}
+
+/// Convenience helper: add a file with explicit `DosDateTime` and MS-DOS `attributes`.
+pub fn CabinetWriter.add_file_with_meta(
+    mut w: CabinetWriter,
+    folder_idx: u16,
+    name: str,
+    data: [u8],
+    dt: DosDateTime,
+    attributes: u16,
+) fails { CabError } {
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    let spec: WriterFileSpec = WriterFileSpec.with_meta(nb.view_of(), data, dt, attributes)
+    w.add_file_spec(folder_idx, move spec)?
+}
+
+@inline(always)
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+@inline(always)
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Encode all folders and serialize the complete, canonical MS-CAB v1.3 `.cab` file.
+pub fn CabinetWriter.finish(w: CabinetWriter) -> Vec<u8> fails { CabError } {
+    let num_folders: u64 = w.folders.len()
+    let total_files: u64 = 0u64
+    let max_folder_res: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < num_folders {
+        total_files += w.folders[fi].files.len()
+        if w.folders[fi].reserve.len() > max_folder_res {
+            max_folder_res = w.folders[fi].reserve.len()
+        }
+        fi += 1u64
+    }
+    if total_files > MAX_NUM_FILES {
+        fail .InvalidWriterInput { value: total_files, max: MAX_NUM_FILES }
+    }
+
+    let has_reserve: bool = w.header_reserve.len() > 0u64
+        || max_folder_res > 0u64
+        || w.data_reserve_size > 0u8
+    let flags: u16 = if has_reserve { FLAG_RESERVE_PRESENT } else { 0u16 }
+    let folder_res_size: u8 = max_folder_res.to_u8()
+    let data_res_size: u8 = w.data_reserve_size
+    let data_res_zeros: Vec<u8> = Vec.filled<u8>(data_res_size.to_u64(), 0u8)
+
+    // 1. Compress/chunk every folder's concatenated file stream into CFDATA blocks.
+    let folder_blocks: Vec<Vec<EncodedBlock>> = Vec.with_capacity<Vec<EncodedBlock>>(num_folders)
+    let folder_file_offsets: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(num_folders)
+
+    let compressor: MsZipCompressor = MsZipCompressor.new()
+    let folder_i: u64 = 0u64
+    while folder_i < num_folders {
+        let fspec_comp: CompressionType = w.folders[folder_i].compression
+        let fcount: u64 = w.folders[folder_i].files.len()
+
+        // Concatenate all file bodies in this folder and record each file's folder_offset.
+        let total_uncomp: u64 = 0u64
+        let offs: Vec<u32> = Vec.with_capacity<u32>(fcount)
+        let k: u64 = 0u64
+        while k < fcount {
+            offs.push(total_uncomp.to_u32())
+            total_uncomp += w.folders[folder_i].files[k].data.len()
+            k += 1u64
+        }
+        let concat: Vec<u8> = Vec.with_capacity_u8(total_uncomp)
+        let k2: u64 = 0u64
+        while k2 < fcount {
+            let dslice: [u8] = w.folders[folder_i].files[k2].data.view_of()
+            let b: u64 = 0u64
+            while b < dslice.len() {
+                concat.push(dslice[b])
+                b += 1u64
+            }
+            k2 += 1u64
+        }
+
+        // Split concatenated folder stream into <= 32768-byte CFDATA blocks.
+        let blocks: Vec<EncodedBlock> = Vec.new<EncodedBlock>()
+        if fspec_comp == .MsZip {
+            compressor.reset()
+        }
+        let cslice: [u8] = concat.view_of()
+        let pos: u64 = 0u64
+        while pos < total_uncomp {
+            let rem: u64 = total_uncomp - pos
+            let take: u64 = if rem > MAX_UNCOMPRESSED_BLOCK_SIZE {
+                MAX_UNCOMPRESSED_BLOCK_SIZE
+            } else {
+                rem
+            }
+            let chunk: [u8] = cslice[pos..pos + take]
+            let payload: Vec<u8> = if fspec_comp == .MsZip {
+                compressor.compress_block(chunk)?
+            } else {
+                let raw_blk: Vec<u8> = Vec.with_capacity_u8(take)
+                let bi: u64 = 0u64
+                while bi < take {
+                    raw_blk.push(chunk[bi])
+                    bi += 1u64
+                }
+                raw_blk
+            }
+            let cb_data: u16 = payload.len().to_u16()
+            let cb_uncomp: u16 = take.to_u16()
+            let csum: u32 = cfdata_checksum(
+                cb_data,
+                cb_uncomp,
+                data_res_zeros.view_of(),
+                payload.view_of(),
+            )
+            blocks.push(EncodedBlock { csum, cb_data, cb_uncomp, payload })
+            pos += take
+        }
+
+        folder_blocks.push(move blocks)
+        folder_file_offsets.push(move offs)
+        folder_i += 1u64
+    }
+
+    // 2. Compute exact section offsets (CFHEADER -> CFFOLDER[] -> CFFILE[] -> CFDATA[][]).
+    let header_len: u64 = CFHEADER_BASE_SIZE
+        + if has_reserve { 4u64 + w.header_reserve.len() } else { 0u64 }
+    let folders_len: u64 = num_folders * (CFFOLDER_BASE_SIZE + folder_res_size.to_u64())
+    let coff_files: u64 = header_len + folders_len
+
+    let files_len: u64 = 0u64
+    let fidx_s: u64 = 0u64
+    while fidx_s < num_folders {
+        let fc: u64 = w.folders[fidx_s].files.len()
+        let j: u64 = 0u64
+        while j < fc {
+            files_len += CFFILE_BASE_SIZE + w.folders[fidx_s].files[j].name.len() + 1u64
+            j += 1u64
+        }
+        fidx_s += 1u64
+    }
+
+    let data_start: u64 = coff_files + files_len
+    let folder_data_offsets: Vec<u32> = Vec.with_capacity<u32>(num_folders)
+    let cur_data_off: u64 = data_start
+    let di: u64 = 0u64
+    while di < num_folders {
+        folder_data_offsets.push(cur_data_off.to_u32())
+        let bc: u64 = folder_blocks[di].len()
+        let bi: u64 = 0u64
+        while bi < bc {
+            cur_data_off += CFDATA_BASE_SIZE
+                + data_res_size.to_u64()
+                + folder_blocks[di][bi].cb_data.to_u64()
+            bi += 1u64
+        }
+        di += 1u64
+    }
+
+    let total_cab_size: u64 = cur_data_off
+    if total_cab_size > MAX_TOTAL_CAB_SIZE.to_u64() {
+        fail .InvalidWriterInput { value: total_cab_size, max: MAX_TOTAL_CAB_SIZE.to_u64() }
+    }
+
+    // 3. Serialize complete cabinet into a single pre-sized Vec<u8>.
+    let out: Vec<u8> = Vec.with_capacity_u8(total_cab_size)
+
+    // CFHEADER (36 bytes + optional reserve).
+    push_u32_le(mut out, FILE_SIGNATURE)
+    push_u32_le(mut out, 0u32) // reserved1
+    push_u32_le(mut out, total_cab_size.to_u32())
+    push_u32_le(mut out, 0u32) // reserved2
+    push_u32_le(mut out, coff_files.to_u32())
+    push_u32_le(mut out, 0u32) // reserved3
+    out.push(VERSION_MINOR)
+    out.push(VERSION_MAJOR)
+    push_u16_le(mut out, num_folders.to_u16())
+    push_u16_le(mut out, total_files.to_u16())
+    push_u16_le(mut out, flags)
+    push_u16_le(mut out, w.set_id)
+    push_u16_le(mut out, w.i_cabinet)
+
+    if has_reserve {
+        push_u16_le(mut out, w.header_reserve.len().to_u16())
+        out.push(folder_res_size)
+        out.push(data_res_size)
+        let hr: [u8] = w.header_reserve.view_of()
+        let hri: u64 = 0u64
+        while hri < hr.len() {
+            out.push(hr[hri])
+            hri += 1u64
+        }
+    }
+
+    // CFFOLDER entries.
+    let fo: u64 = 0u64
+    while fo < num_folders {
+        push_u32_le(mut out, folder_data_offsets[fo])
+        push_u16_le(mut out, folder_blocks[fo].len().to_u16())
+        push_u16_le(mut out, w.folders[fo].compression.to_bitfield())
+        let fr: [u8] = w.folders[fo].reserve.view_of()
+        let fri: u64 = 0u64
+        while fri < folder_res_size.to_u64() {
+            if fri < fr.len() {
+                out.push(fr[fri])
+            } else {
+                out.push(0u8)
+            }
+            fri += 1u64
+        }
+        fo += 1u64
+    }
+
+    // CFFILE entries (emitted in folder order, matching folder_offset order).
+    let ff: u64 = 0u64
+    while ff < num_folders {
+        let fc: u64 = w.folders[ff].files.len()
+        let j: u64 = 0u64
+        while j < fc {
+            let fl: WriterFileSpec = w.folders[ff].files[j]
+            push_u32_le(mut out, fl.data.len().to_u32())
+            push_u32_le(mut out, folder_file_offsets[ff][j])
+            push_u16_le(mut out, ff.to_u16())
+            push_u16_le(mut out, fl.date)
+            push_u16_le(mut out, fl.time)
+            push_u16_le(mut out, fl.attributes)
+            let nm: [u8] = fl.name.view_of()
+            let ni: u64 = 0u64
+            while ni < nm.len() {
+                out.push(nm[ni])
+                ni += 1u64
+            }
+            out.push(0u8)
+            j += 1u64
+        }
+        ff += 1u64
+    }
+
+    // CFDATA blocks for every folder.
+    let db: u64 = 0u64
+    while db < num_folders {
+        let bc: u64 = folder_blocks[db].len()
+        let bi: u64 = 0u64
+        while bi < bc {
+            let blk: EncodedBlock = folder_blocks[db][bi]
+            push_u32_le(mut out, blk.csum)
+            push_u16_le(mut out, blk.cb_data)
+            push_u16_le(mut out, blk.cb_uncomp)
+            let rz: u64 = 0u64
+            while rz < data_res_size.to_u64() {
+                out.push(0u8)
+                rz += 1u64
+            }
+            let pl: [u8] = blk.payload.view_of()
+            let pi: u64 = 0u64
+            while pi < pl.len() {
+                out.push(pl[pi])
+                pi += 1u64
+            }
+            bi += 1u64
+        }
+        db += 1u64
+    }
+
+    out
+}

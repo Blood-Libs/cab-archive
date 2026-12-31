@@ -1,0 +1,51 @@
+/// Zero-allocation error taxonomy for Microsoft Cabinet (`.cab`, MS-CAB v1.3)
+/// parsing, checksum verification, MSZIP decompression/compression, and writing.
+///
+/// Every variant is `@derive(Copy, Eq, Show)` so zero-allocation header/folder/file
+/// cursors and `@budget(max_heap_allocs: 0)` callers remain completely heap-free
+/// even on failure paths.
+namespace cab_archive
+
+/// All recoverable failure modes in `cab_archive`.
+@derive(Copy, Eq, Show)
+pub enum CabError {
+    /// Archive did not start with the 4-byte `"MSCF"` signature (`0x4643534D` LE).
+    InvalidSignature { pub offset: u64 }
+    /// Input ended before the required header, entry, string, or data bytes were available.
+    UnexpectedEof { pub offset: u64, pub needed: u64, pub available: u64 }
+    /// Declared `cbCabinet` exceeded the MS-CAB 2 GiB limit (`0x7FFFFFFF`) or the input slice.
+    InvalidCabinetSize { pub declared: u32, pub actual: u64 }
+    /// Unsupported cabinet format version (supported: `<= 1.3`).
+    UnsupportedVersion { pub major: u8, pub minor: u8 }
+    /// NUL-terminated string exceeded the MS-CAB 255-byte limit or lacked a trailing NUL.
+    InvalidString { pub offset: u64 }
+    /// `CFFOLDER` compression bitfield contained an unrecognized method or invalid parameters.
+    InvalidCompressionType { pub bits: u16 }
+    /// Compression scheme (`Quantum` or `Lzx`) is recognized in metadata but not supported by this codec.
+    UnsupportedCompression { pub compression: CompressionType }
+    /// `CFFILE` referenced a folder index out of range of the cabinet's `CFFOLDER` table.
+    FolderIndexOutOfBounds { pub folder_index: u16, pub num_folders: u16 }
+    /// `CFDATA` header `cbUncomp` exceeded the MS-CAB 32 KiB (`32768`) per-block limit,
+    /// or did not match `cbData` in an uncompressed (`None`) folder.
+    InvalidDataBlockSize { pub block_index: u64, pub cb_data: u16, pub cb_uncomp: u16 }
+    /// `CFDATA` checksum verification failed against `CSUMCompute`.
+    ChecksumMismatch { pub block_index: u64, pub expected: u32, pub actual: u32 }
+    /// Requested file was not found in the cabinet index.
+    FileNotFound
+    /// Requested file byte range `[folder_offset, folder_offset + size)` exceeded the folder's uncompressed stream.
+    FileOutOfBounds { pub folder_offset: u64, pub size: u64, pub available: u64 }
+    /// MSZIP `CFDATA` payload did not begin with the mandatory `"CK"` (`0x43 0x4B`) signature.
+    InvalidMsZipSignature { pub offset: u64 }
+    /// RFC 1951 DEFLATE block header had reserved `BTYPE=3` or invalid stored-block `LEN`/`NLEN`.
+    InvalidDeflateBlock { pub offset: u64 }
+    /// RFC 1951 Huffman table was oversubscribed, incomplete, or contained an invalid symbol/length.
+    InvalidHuffmanTable
+    /// RFC 1951 Huffman bitcode did not match any assigned symbol.
+    InvalidHuffmanCode
+    /// LZ77 back-reference distance exceeded the available sliding window or produced too many bytes.
+    InvalidDeflateDistance { pub distance: u32, pub available: u64 }
+    /// Inflated MSZIP block length did not match the `CFDATA` `cbUncomp` header field.
+    UncompressedSizeMismatch { pub expected: u64, pub actual: u64 }
+    /// Writer received invalid metadata (too many folders/files, oversized reserve/name, or empty name).
+    InvalidWriterInput { pub value: u64, pub max: u64 }
+}

@@ -1,0 +1,537 @@
+/// Exhaustive RFC 1951 & MSZIP (`"CK"` + 32 KiB cross-block sliding dictionary) tests:
+/// stored blocks, fixed Huffman, dynamic Huffman (including >9-bit deep codes hitting
+/// 2nd-level sub-tables), explicit cross-block LZ77 back-references, periodic overlapping
+/// matches, incompressible stored fallback, and anti-zip-bomb / malformed stream rejections.
+namespace cab_archive
+
+priv fn mszip_assert_eq(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+}
+
+priv fn make_repeating_prime(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    let i: u64 = 0u64
+    while i < size {
+        out.push((i % 251u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_prng_bytes(size: u64, seed0: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    let s: u64 = seed0
+    let i: u64 = 0u64
+    while i < size {
+        s = s * 6364136223846793005u64 + 1442695040888963407u64
+        out.push(((s >> 33u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Official rust-cab Dynamic Huffman Vector (BTYPE=2)
+// ---------------------------------------------------------------------------
+
+test "mszip_rust_cab_lorem_ipsum_dynamic_huffman" {
+    let input: [u8; 107] = [
+        0x43u8, 0x4Bu8, 0x25u8, 0xCCu8, 0xD1u8, 0x09u8, 0x03u8, 0x31u8,
+        0x0Cu8, 0x04u8, 0xD1u8, 0x56u8, 0xB6u8, 0x80u8, 0x23u8, 0x95u8,
+        0xA4u8, 0x09u8, 0xC5u8, 0x12u8, 0xC7u8, 0x82u8, 0x65u8, 0xFBu8,
+        0x2Cu8, 0xA9u8, 0xFFu8, 0x18u8, 0xEEu8, 0x7Bu8, 0x78u8, 0xF3u8,
+        0x9Du8, 0xDBu8, 0x1Cu8, 0x5Cu8, 0x51u8, 0x0Eu8, 0x9Du8, 0x7Du8,
+        0x6Eu8, 0x04u8, 0x13u8, 0xE2u8, 0x96u8, 0x17u8, 0xDAu8, 0x1Cu8,
+        0x61u8, 0x2Du8, 0x2Du8, 0x6Bu8, 0x43u8, 0x94u8, 0x8Bu8, 0xD1u8,
+        0x38u8, 0x6Eu8, 0x58u8, 0xE7u8, 0x89u8, 0x61u8, 0x7Au8, 0x00u8,
+        0x8Cu8, 0x15u8, 0x3Eu8, 0x15u8, 0x69u8, 0xBEu8, 0x0Eu8, 0xE6u8,
+        0x68u8, 0x54u8, 0x6Au8, 0x8Du8, 0x44u8, 0x25u8, 0xBAu8, 0xFCu8,
+        0xCEu8, 0x1Eu8, 0x96u8, 0xEFu8, 0xDAu8, 0xE0u8, 0x72u8, 0x0Fu8,
+        0x81u8, 0x74u8, 0x3Eu8, 0x25u8, 0x9Fu8, 0x3Fu8, 0x12u8, 0x5Du8,
+        0x2Du8, 0x87u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8,
+    ]
+    let exp: Vec<u8> = std.bytes.of_str(
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
+    )
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+    // Exact 98-byte slice (without extra zeros)
+    let got: Vec<u8> = d.decompress_block(input[0u64..98u64], exp.len())?
+    mszip_assert_eq(got.view_of(), exp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Stored Block (BTYPE=0) + Multi-Subblock + MSZIP Sync Terminator (0x0003)
+// ---------------------------------------------------------------------------
+
+test "mszip_stored_block_and_multi_subblock_sync_terminator" {
+    // Subblock 0: BFINAL=0, BTYPE=0 (stored) "Hello, " (7 bytes)
+    // Subblock 1: BFINAL=0, BTYPE=0 (stored) "MSZIP!" (6 bytes)
+    // Subblock 2: BFINAL=1, BTYPE=1 (fixed) empty EOB -> 0x03 0x00 (MSZIP_BLOCK_TERMINATOR!)
+    let pkt: Vec<u8> = Vec.new<u8>()
+    pkt.push(MSZIP_SIG_0)
+    pkt.push(MSZIP_SIG_1)
+    // Stored block 0 (BFINAL=0, BTYPE=00 => 0x00), len=7, nlen=0xFFF8
+    pkt.push(0x00u8)
+    pkt.push(7u8)
+    pkt.push(0u8)
+    pkt.push(0xF8u8)
+    pkt.push(0xFFu8)
+    let s0: Vec<u8> = std.bytes.of_str("Hello, ")
+    let i: u64 = 0u64
+    while i < s0.len() { pkt.push(s0[i]); i += 1u64 }
+    // Stored block 1 (BFINAL=0, BTYPE=00 => 0x00), len=6, nlen=0xFFF9
+    pkt.push(0x00u8)
+    pkt.push(6u8)
+    pkt.push(0u8)
+    pkt.push(0xF9u8)
+    pkt.push(0xFFu8)
+    let s1: Vec<u8> = std.bytes.of_str("MSZIP!")
+    i = 0u64
+    while i < s1.len() { pkt.push(s1[i]); i += 1u64 }
+    // MSZIP_BLOCK_TERMINATOR (BFINAL=1, BTYPE=01, EOB=0000000 => 0x0003 LE)
+    pkt.push(0x03u8)
+    pkt.push(0x00u8)
+
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+    let got: Vec<u8> = d.decompress_block(pkt.view_of(), 13u64)?
+    let exp: Vec<u8> = std.bytes.of_str("Hello, MSZIP!")
+    mszip_assert_eq(got.view_of(), exp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Explicit Cross-Block 32 KiB Sliding Window Back-Reference Test!
+// ---------------------------------------------------------------------------
+
+test "mszip_explicit_cross_block_sliding_window_backreference" {
+    // Block 0: 32,768 bytes with a unique 64-byte marker at offset 768 (distance = 32,000 from end of block 0!)
+    let blk0_raw: Vec<u8> = Vec.filled<u8>(32_768u64, 0x2Eu8)
+    let marker: Vec<u8> = std.bytes.of_str("CROSS-BLOCK-SLIDING-WINDOW-32K-PROOF-MARKER-0123456789ABCDEF!!!!")
+    assert marker.len() == 64u64
+    let m: u64 = 0u64
+    while m < 64u64 {
+        blk0_raw[768u64 + m] = marker[m]
+        m += 1u64
+    }
+
+    // Encode Block 0 as stored MSZIP block
+    let blk0_pkt: Vec<u8> = Vec.with_capacity_u8(32_768u64 + 7u64)
+    blk0_pkt.push(MSZIP_SIG_0)
+    blk0_pkt.push(MSZIP_SIG_1)
+    blk0_pkt.push(0x01u8) // BFINAL=1, BTYPE=0
+    blk0_pkt.push(0x00u8)
+    blk0_pkt.push(0x80u8) // 32768
+    blk0_pkt.push(0xFFu8)
+    blk0_pkt.push(0x7Fu8) // !32768
+    let k: u64 = 0u64
+    while k < 32_768u64 { blk0_pkt.push(blk0_raw[k]); k += 1u64 }
+
+    // Block 1: Hand-crafted Fixed Huffman block containing ONLY a single LZ77 match
+    // (length = 64, distance = 32,000) referencing directly into Block 0's marker!
+    // Since current block offset is 0, distance=32,000 MUST come from the retained 32 KiB dictionary!
+    let blk1_pkt: Vec<u8> = Vec.new<u8>()
+    blk1_pkt.push(MSZIP_SIG_0)
+    blk1_pkt.push(MSZIP_SIG_1)
+    let bw: DeflateBitWriter = dbw_new()
+    dbw_put(mut bw, 3u32, 3u32, mut blk1_pkt) // BFINAL=1, BTYPE=1 (fixed)
+    emit_fixed_match(mut bw, 64u32, 32_000u32, mut blk1_pkt)
+    emit_fixed_litlen(mut bw, 256u32, mut blk1_pkt) // EOB
+    dbw_flush(mut bw, mut blk1_pkt)
+
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+    let out0: Vec<u8> = d.decompress_block(blk0_pkt.view_of(), 32_768u64)?
+    mszip_assert_eq(out0.view_of(), blk0_raw.view_of())
+
+    let out1: Vec<u8> = d.decompress_block(blk1_pkt.view_of(), 64u64)?
+    mszip_assert_eq(out1.view_of(), marker.view_of())
+
+    // After reset(), the same blk1_pkt MUST fail because the dictionary is empty!
+    d.reset()
+    assert (try d.decompress_block(blk1_pkt.view_of(), 64u64)) is .Err(.InvalidDeflateDistance { distance: 32_000u32, available: 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dynamic Huffman Deep Codes (> 9 bits -> 2nd-level Sub-table Lookup)
+// ---------------------------------------------------------------------------
+
+test "mszip_dynamic_huffman_subtable_over_9_bits" {
+    // Construct a valid complete Huffman tree over 13 symbols with lengths:
+    // sym 0 ('\0'): len 1, sym 1: len 2, ..., sym 10: len 11, sym 11: len 12, sym 256 (EOB): len 12!
+    // Kraft sum: 1/2 + 1/4 + ... + 1/2048 + 1/4096 + 1/4096 = 1 (exact!)
+    // Symbols 9 (10 bits), 10 (11 bits), 11 (12 bits), and 256 (12 bits) ALL exceed LITLEN_ROOT_BITS=9
+    // and exercise our 2nd-level Huffman sub-table builder & decoder!
+    let ll: [u8; 257] = [0u8; 257]
+    ll[0u64] = 1u8
+    ll[1u64] = 2u8
+    ll[2u64] = 3u8
+    ll[3u64] = 4u8
+    ll[4u64] = 5u8
+    ll[5u64] = 6u8
+    ll[6u64] = 7u8
+    ll[7u64] = 8u8
+    ll[8u64] = 9u8
+    ll[9u64] = 10u8
+    ll[10u64] = 11u8
+    ll[11u64] = 12u8
+    ll[256u64] = 12u8
+
+    // Build table directly with build_huff_table to verify canonical assignment, then also craft a real BTYPE=2 stream!
+    let tbl: Vec<u32> = Vec.filled<u32>(LITLEN_TABLE_CAP, 0u32)
+    build_huff_table(ll, 257u64, LITLEN_ROOT_BITS, false, mut tbl)?
+
+    // Craft a real BTYPE=2 MSZIP block encoding the above tree using fixed 4-bit code-length codes:
+    // CL symbols needed: 0 (len=2), 1..=12 (len=4 each) + sym 18 (len=2) to zero-run 244 symbols!
+    // Wait: simpler complete CL tree! Symbols used in CL: 0..12, 18 (14 symbols):
+    // Give sym 0..11 len=4 (12/16), sym 12 len=3 (2/16), sym 18 len=3 (2/16) -> 16/16 = 1! Exact!
+    // Canonical CL codes:
+    // len 3: sym 12 -> 000 (0), sym 18 -> 001 (1)
+    // len 4: sym 0..11 -> 0100 (4) .. 1111 (15)
+    let cl_code_of: [u32; 19] = [0u32; 19]
+    let cl_len_of: [u32; 19] = [0u32; 19]
+    cl_code_of[12u64] = 0u32; cl_len_of[12u64] = 3u32
+    cl_code_of[18u64] = 1u32; cl_len_of[18u64] = 3u32
+    let ci: u64 = 0u64
+    while ci < 12u64 {
+        cl_code_of[ci] = 4u32 + ci.to_u32()
+        cl_len_of[ci] = 4u32
+        ci += 1u64
+    }
+
+    let pkt: Vec<u8> = Vec.new<u8>()
+    pkt.push(MSZIP_SIG_0)
+    pkt.push(MSZIP_SIG_1)
+    let bw: DeflateBitWriter = dbw_new()
+    // BFINAL=1, BTYPE=2 (0b10) => 0b101 = 5
+    dbw_put(mut bw, 5u32, 3u32, mut pkt)
+    // HLIT = 257 - 257 = 0 (5 bits), HDIST = 1 - 1 = 0 (5 bits), HCLEN = 19 - 4 = 15 (4 bits)
+    dbw_put(mut bw, 0u32, 5u32, mut pkt)
+    dbw_put(mut bw, 0u32, 5u32, mut pkt)
+    dbw_put(mut bw, 15u32, 4u32, mut pkt)
+    // Emit 19 3-bit code lengths in CL_ORDER
+    let oi: u64 = 0u64
+    while oi < 19u64 {
+        let sym: u64 = CL_ORDER[oi].to_u64()
+        dbw_put(mut bw, cl_len_of[sym], 3u32, mut pkt)
+        oi += 1u64
+    }
+    // Emit litlen lengths: syms 0..11 have lengths 1..12
+    let si: u64 = 0u64
+    while si < 12u64 {
+        let lval: u64 = si + 1u64
+        dbw_put(mut bw, bit_reverse_n(cl_code_of[lval], cl_len_of[lval]), cl_len_of[lval], mut pkt)
+        si += 1u64
+    }
+    // Emit 244 zeros for syms 12..255 using two sym-18 runs (138 + 106 = 244)
+    dbw_put(mut bw, bit_reverse_n(cl_code_of[18u64], cl_len_of[18u64]), cl_len_of[18u64], mut pkt)
+    dbw_put(mut bw, 138u32 - 11u32, 7u32, mut pkt)
+    dbw_put(mut bw, bit_reverse_n(cl_code_of[18u64], cl_len_of[18u64]), cl_len_of[18u64], mut pkt)
+    dbw_put(mut bw, 106u32 - 11u32, 7u32, mut pkt)
+    // Emit sym 256 (EOB) with length 12
+    dbw_put(mut bw, bit_reverse_n(cl_code_of[12u64], cl_len_of[12u64]), cl_len_of[12u64], mut pkt)
+    // Emit 1 dist code length = 0 (empty distance table allowed)
+    dbw_put(mut bw, bit_reverse_n(cl_code_of[0u64], cl_len_of[0u64]), cl_len_of[0u64], mut pkt)
+
+    // Canonical codes for our 13 litlen symbols:
+    // sym 0 (len 1): 0
+    // sym 1 (len 2): 10 (2)
+    // ...
+    // sym k (len k+1, k<=10): (2^(k+1) - 2)
+    // sym 11 (len 12): 0xFFE (4094), sym 256 (len 12): 0xFFF (4095)
+    let expected: [u8; 12] = [11u8, 10u8, 9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8]
+    let ei: u64 = 0u64
+    while ei < 12u64 {
+        let s: u32 = expected[ei].to_u32()
+        let l: u32 = s + 1u32
+        let code: u32 = (1u32 << l) - 2u32
+        dbw_put(mut bw, bit_reverse_n(code, l), l, mut pkt)
+        ei += 1u64
+    }
+    // EOB (sym 256, len 12, code 0xFFF)
+    dbw_put(mut bw, bit_reverse_n(0xFFFu32, 12u32), 12u32, mut pkt)
+    dbw_flush(mut bw, mut pkt)
+
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+    let got: Vec<u8> = d.decompress_block(pkt.view_of(), 12u64)?
+    mszip_assert_eq(got.view_of(), expected)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Compressor <-> Decompressor Multi-Block Round-Trips & Stored Fallback
+// ---------------------------------------------------------------------------
+
+test "mszip_compressor_roundtrip_32k_boundaries_and_cross_block_savings" {
+    // Test exact block boundaries: 32767, 32768, 32769, and 65536 bytes
+    let sizes: [u64; 4] = [32_767u64, 32_768u64, 32_769u64, 65_536u64]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let orig: Vec<u8> = make_repeating_prime(sizes[si])
+        let comp: MsZipCompressor = MsZipCompressor.new()
+        let decomp: MsZipDecompressor = MsZipDecompressor.new()
+        let ov: [u8] = orig.view_of()
+        let out: Vec<u8> = Vec.with_capacity_u8(orig.len())
+
+        let pos: u64 = 0u64
+        while pos < orig.len() {
+            let rem: u64 = orig.len() - pos
+            let take: u64 = if rem > 32_768u64 { 32_768u64 } else { rem }
+            let pkt: Vec<u8> = comp.compress_block(ov[pos..pos + take])?
+            assert pkt.len() >= 2u64 && pkt[0u64] == MSZIP_SIG_0 && pkt[1u64] == MSZIP_SIG_1
+            let dec: Vec<u8> = decomp.decompress_block(pkt.view_of(), take)?
+            let k: u64 = 0u64
+            while k < dec.len() { out.push(dec[k]); k += 1u64 }
+            pos += take
+        }
+        mszip_assert_eq(out.view_of(), ov)
+        si += 1u64
+    }
+
+    // Verify cross-block dictionary compression:
+    // Block 0 = 16 KiB pseudo-random (incompressible -> stored ~16391 bytes).
+    // Block 1 = EXACT SAME 16 KiB bytes -> cross-block LZ77 compresses it to < 500 bytes!
+    let rand16k: Vec<u8> = make_prng_bytes(16_384u64, 0x1234_5678_9ABC_DEF0u64)
+    let comp2: MsZipCompressor = MsZipCompressor.new()
+    let decomp2: MsZipDecompressor = MsZipDecompressor.new()
+    let p0: Vec<u8> = comp2.compress_block(rand16k.view_of())?
+    let p1: Vec<u8> = comp2.compress_block(rand16k.view_of())?
+    assert p0.len() == 16_384u64 + 7u64 // stored fallback on incompressible block 0
+    assert p1.len() < 512u64 // cross-block sliding window match compressed block 1 dramatically!
+    let d0: Vec<u8> = decomp2.decompress_block(p0.view_of(), 16_384u64)?
+    let d1: Vec<u8> = decomp2.decompress_block(p1.view_of(), 16_384u64)?
+    mszip_assert_eq(d0.view_of(), rand16k.view_of())
+    mszip_assert_eq(d1.view_of(), rand16k.view_of())
+}
+
+test "mszip_overlapping_periodic_lz77_matches" {
+    // Runs with period 1 (zeros), period 3 ("ABC"), and period 7 ("1234567")
+    let buf: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    let i: u64 = 0u64
+    while i < 1000u64 { buf.push(0x5Au8); i += 1u64 }
+    let p3: [u8; 3] = [0x41u8, 0x42u8, 0x43u8]
+    i = 0u64
+    while i < 1500u64 { buf.push(p3[i % 3u64]); i += 1u64 }
+    let p7: [u8; 7] = [0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8]
+    i = 0u64
+    while i < 1596u64 { buf.push(p7[i % 7u64]); i += 1u64 }
+
+    let comp: MsZipCompressor = MsZipCompressor.new()
+    let pkt: Vec<u8> = comp.compress_block(buf.view_of())?
+    assert pkt.len() < 200u64
+
+    let decomp: MsZipDecompressor = MsZipDecompressor.new()
+    let got: Vec<u8> = decomp.decompress_block(pkt.view_of(), buf.len())?
+    mszip_assert_eq(got.view_of(), buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Malformed Stream & Anti-Zip-Bomb Rejections
+// ---------------------------------------------------------------------------
+
+test "mszip_reject_bad_sig_btype3_bad_nlen_and_zip_bomb" {
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+
+    // Missing or wrong "CK" signature
+    assert (try d.decompress_block([], 0u64)) is .Err(.InvalidMsZipSignature { .. })
+    assert (try d.decompress_block([0x43u8], 0u64)) is .Err(.InvalidMsZipSignature { .. })
+    assert (try d.decompress_block([0x43u8, 0x4Cu8, 0x03u8, 0x00u8], 0u64)) is .Err(.InvalidMsZipSignature { .. })
+
+    // Reserved BTYPE=3 (BFINAL=1, BTYPE=11 => 0x07)
+    assert (try d.decompress_block([0x43u8, 0x4Bu8, 0x07u8], 1u64)) is .Err(.InvalidDeflateBlock { .. })
+
+    // Stored block with bad NLEN (len=4, nlen=0x0000 != 0xFFFB)
+    let bad_nlen: [u8; 11] = [0x43u8, 0x4Bu8, 0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 1u8, 2u8, 3u8, 4u8]
+    assert (try d.decompress_block(bad_nlen, 4u64)) is .Err(.InvalidDeflateBlock { .. })
+
+    // Anti-zip-bomb: expected_uncomp > 32768 rejected immediately
+    assert (try d.decompress_block([0x43u8, 0x4Bu8, 0x03u8, 0x00u8], 32_769u64)) is .Err(.InvalidDataBlockSize { .. })
+
+    // Uncompressed size mismatch: valid empty fixed block produces 0 bytes when 10 expected
+    assert (try d.decompress_block([0x43u8, 0x4Bu8, 0x03u8, 0x00u8], 10u64)) is .Err(.UncompressedSizeMismatch { expected: 10u64, actual: 0u64 })
+
+    // Anti-zip-bomb: compressed stream expands beyond expected_uncomp (claims 10 bytes, actually 500 zeros)
+    let zeros: Vec<u8> = Vec.filled<u8>(500u64, 0u8)
+    let c: MsZipCompressor = MsZipCompressor.new()
+    let zpkt: Vec<u8> = c.compress_block(zeros.view_of())?
+    assert (try d.decompress_block(zpkt.view_of(), 10u64)) is .Err(.UncompressedSizeMismatch { .. })
+}
+
+test "mszip_reject_oversubscribed_and_incomplete_huffman_tables" {
+    let tbl: Vec<u32> = Vec.filled<u32>(LITLEN_TABLE_CAP, 0u32)
+
+    // Oversubscribed: three 1-bit codes (Kraft sum = 3/2 > 1)
+    let over: [u8; 3] = [1u8, 1u8, 1u8]
+    assert (try build_huff_table(over, 3u64, LITLEN_ROOT_BITS, false, mut tbl)) is .Err(.InvalidHuffmanTable)
+
+    // Incomplete: two 2-bit codes (Kraft sum = 2/4 < 1)
+    let inc: [u8; 2] = [2u8, 2u8]
+    assert (try build_huff_table(inc, 2u64, LITLEN_ROOT_BITS, false, mut tbl)) is .Err(.InvalidHuffmanTable)
+
+    // Empty table rejected when allow_empty == false, accepted when allow_empty == true
+    let empty: [u8; 4] = [0u8; 4]
+    assert (try build_huff_table(empty, 4u64, LITLEN_ROOT_BITS, false, mut tbl)) is .Err(.InvalidHuffmanTable)
+    assert (try build_huff_table(empty, 4u64, DIST_ROOT_BITS, true, mut tbl)) is .Ok(_)
+
+    // Single-symbol 1-bit tree accepted (RFC 1951 single-code exception)
+    let single: [u8; 4] = [0u8, 1u8, 0u8, 0u8]
+    assert (try build_huff_table(single, 4u64, DIST_ROOT_BITS, true, mut tbl)) is .Ok(_)
+}
+
+test "mszip_dynamic_huffman_rle_16_17_18_and_invalid_rle_at_index_zero" {
+    // Craft a BTYPE=2 block using CL symbols 0, 2, 16, 17, 18:
+    // CL tree: sym 0 (len=2 -> 00), sym 2 (len=2 -> 01), sym 16 (len=3 -> 100),
+    // sym 17 (len=3 -> 101), sym 18 (len=2 -> 11)? Wait: 2/4+2/4+1/8+1/8 = 5/4 > 1.
+    // Valid complete 5-symbol CL tree:
+    // len 2: sym 0 (00), sym 2 (01), sym 18 (10) => 3/4
+    // len 3: sym 16 (110), sym 17 (111) => 2/8 = 1/4. Total = 1!
+    // Litlen lengths (257 symbols):
+    //   sym 0..3: len 2 (using sym 2 once + sym 16 repeat 3x = 4 symbols of len 2! Wait: 4 symbols of len 2 leaves no room for EOB!)
+    //   Better: len 3 for sym 0..6 (7 symbols) + EOB (sym 256) len 3 => 8 symbols of len 3 = 1!
+    //   Use CL sym 3 (len=2 -> 01) + sym 16 repeat 6x (6 + 1 = 7 symbols of len 3 -> sym 0..6)
+    //   + sym 18 (138 zeros) + sym 18 (104 zeros) + sym 17 (7 zeros) = 249 zeros for sym 7..255!
+    //   + sym 3 for EOB (sym 256) + sym 0 for 1 dist length = 0!
+    // Check: 7 + 138 + 104 + 7 = 256! Then sym 256 gets len 3! Total litlen = 257, dist = 1!
+    let pkt: Vec<u8> = Vec.new<u8>()
+    pkt.push(MSZIP_SIG_0)
+    pkt.push(MSZIP_SIG_1)
+    let bw: DeflateBitWriter = dbw_new()
+    dbw_put(mut bw, 5u32, 3u32, mut pkt) // BFINAL=1, BTYPE=2
+    dbw_put(mut bw, 0u32, 5u32, mut pkt) // HLIT = 257
+    dbw_put(mut bw, 0u32, 5u32, mut pkt) // HDIST = 1
+    dbw_put(mut bw, 15u32, 4u32, mut pkt) // HCLEN = 19
+    // CL lengths: sym 0=2, sym 3=2, sym 16=3, sym 17=3, sym 18=2, rest=0
+    // Canonical CL codes:
+    //   len 2: sym 0 -> 00 (0), sym 3 -> 01 (1), sym 18 -> 10 (2)
+    //   len 3: sym 16 -> 110 (6), sym 17 -> 111 (7)
+    let oi: u64 = 0u64
+    while oi < 19u64 {
+        let s: u8 = CL_ORDER[oi]
+        let l: u32 = if s == 0u8 || s == 3u8 || s == 18u8 {
+            2u32
+        } else if s == 16u8 || s == 17u8 {
+            3u32
+        } else {
+            0u32
+        }
+        dbw_put(mut bw, l, 3u32, mut pkt)
+        oi += 1u64
+    }
+    // sym 0: len=3 (CL code 01 reversed 2b = 10 = 2)
+    dbw_put(mut bw, bit_reverse_n(1u32, 2u32), 2u32, mut pkt)
+    // sym 1..6: CL sym 16 (code 110 rev 3b = 011 = 3) + 2-bit extra = 3 (means repeat 3+3=6 times!)
+    dbw_put(mut bw, bit_reverse_n(6u32, 3u32), 3u32, mut pkt)
+    dbw_put(mut bw, 3u32, 2u32, mut pkt)
+    // sym 7..255 (249 zeros): 138 + 104 + 7 = 249
+    dbw_put(mut bw, bit_reverse_n(2u32, 2u32), 2u32, mut pkt) // sym 18
+    dbw_put(mut bw, 138u32 - 11u32, 7u32, mut pkt)
+    dbw_put(mut bw, bit_reverse_n(2u32, 2u32), 2u32, mut pkt) // sym 18
+    dbw_put(mut bw, 104u32 - 11u32, 7u32, mut pkt)
+    dbw_put(mut bw, bit_reverse_n(7u32, 3u32), 3u32, mut pkt) // sym 17
+    dbw_put(mut bw, 7u32 - 3u32, 3u32, mut pkt)
+    // sym 256 (EOB): len=3
+    dbw_put(mut bw, bit_reverse_n(1u32, 2u32), 2u32, mut pkt)
+    // dist 0: len=0 (CL sym 0 -> code 00)
+    dbw_put(mut bw, 0u32, 2u32, mut pkt)
+
+    // Now emit symbols 6, 5, 4, 3, 2, 1, 0, EOB (canonical 3-bit codes 0..7 -> syms 0..6, 256)
+    let exp: [u8; 7] = [6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8]
+    let ei: u64 = 0u64
+    while ei < 7u64 {
+        dbw_put(mut bw, bit_reverse_n(exp[ei].to_u32(), 3u32), 3u32, mut pkt)
+        ei += 1u64
+    }
+    dbw_put(mut bw, bit_reverse_n(7u32, 3u32), 3u32, mut pkt) // EOB
+    dbw_flush(mut bw, mut pkt)
+
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+    let got: Vec<u8> = d.decompress_block(pkt.view_of(), 7u64)?
+    mszip_assert_eq(got.view_of(), exp)
+
+    // Now verify that starting code lengths with sym 16 (no previous length) fails with InvalidHuffmanTable
+    let bad: Vec<u8> = Vec.new<u8>()
+    bad.push(MSZIP_SIG_0)
+    bad.push(MSZIP_SIG_1)
+    let bw2: DeflateBitWriter = dbw_new()
+    dbw_put(mut bw2, 5u32, 3u32, mut bad)
+    dbw_put(mut bw2, 0u32, 5u32, mut bad)
+    dbw_put(mut bw2, 0u32, 5u32, mut bad)
+    dbw_put(mut bw2, 0u32, 4u32, mut bad) // HCLEN = 4 (syms 16, 17, 18, 0)
+    dbw_put(mut bw2, 1u32, 3u32, mut bad) // sym 16 has length 1 (code 0)
+    dbw_put(mut bw2, 0u32, 3u32, mut bad)
+    dbw_put(mut bw2, 0u32, 3u32, mut bad)
+    dbw_put(mut bw2, 0u32, 3u32, mut bad)
+    dbw_put(mut bw2, 0u32, 1u32, mut bad) // emit sym 16 at index 0!
+    dbw_put(mut bw2, 0u32, 2u32, mut bad)
+    dbw_flush(mut bw2, mut bad)
+    assert (try d.decompress_block(bad.view_of(), 0u64)) is .Err(.InvalidHuffmanTable)
+}
+
+test "mszip_reject_missing_eob_and_reserved_fixed_symbols" {
+    let d: MsZipDecompressor = MsZipDecompressor.new()
+
+    // Fixed Huffman block emitting reserved litlen symbol 286 (8-bit code 0xC6)
+    let bad_lit: Vec<u8> = Vec.new<u8>()
+    bad_lit.push(MSZIP_SIG_0)
+    bad_lit.push(MSZIP_SIG_1)
+    let bw: DeflateBitWriter = dbw_new()
+    dbw_put(mut bw, 3u32, 3u32, mut bad_lit) // BFINAL=1, BTYPE=1
+    dbw_put(mut bw, bit_reverse_n(0xC6u32, 8u32), 8u32, mut bad_lit) // sym 286
+    dbw_flush(mut bw, mut bad_lit)
+    assert (try d.decompress_block(bad_lit.view_of(), 1u64)) is .Err(.InvalidHuffmanCode)
+
+    // Fixed Huffman block emitting valid length (sym 257 = len 3) + reserved distance code 30 (5-bit 30)
+    let bad_dist: Vec<u8> = Vec.new<u8>()
+    bad_dist.push(MSZIP_SIG_0)
+    bad_dist.push(MSZIP_SIG_1)
+    let bw2: DeflateBitWriter = dbw_new()
+    dbw_put(mut bw2, 3u32, 3u32, mut bad_dist)
+    emit_fixed_litlen(mut bw2, 0x41u32, mut bad_dist) // literal 'A'
+    emit_fixed_litlen(mut bw2, 257u32, mut bad_dist) // len 3
+    dbw_put(mut bw2, bit_reverse_n(30u32, 5u32), 5u32, mut bad_dist) // reserved dist 30!
+    dbw_flush(mut bw2, mut bad_dist)
+    assert (try d.decompress_block(bad_dist.view_of(), 4u64)) is .Err(.InvalidHuffmanCode)
+}
+
+test "mszip_three_block_96k_sliding_window_eviction" {
+    // 3 full 32 KiB blocks (98,304 bytes total) with distinct per-block sections + repeated suffix
+    let total: u64 = 98_304u64
+    let data: Vec<u8> = Vec.with_capacity_u8(total)
+    let i: u64 = 0u64
+    while i < 32_768u64 {
+        data.push(((i * 13u64 + 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    // Block 1: distinct pattern
+    i = 0u64
+    while i < 32_768u64 {
+        data.push(((i * 29u64 + 101u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    // Block 2: repeats the second half of Block 1 twice (cross-block match into Block 1 after Block 0 evicted)
+    i = 0u64
+    while i < 32_768u64 {
+        data.push(data[49_152u64 + (i % 16_384u64)])
+        i += 1u64
+    }
+
+    let comp: MsZipCompressor = MsZipCompressor.new()
+    let decomp: MsZipDecompressor = MsZipDecompressor.new()
+    let dv: [u8] = data.view_of()
+
+    let p0: Vec<u8> = comp.compress_block(dv[0u64..32_768u64])?
+    let p1: Vec<u8> = comp.compress_block(dv[32_768u64..65_536u64])?
+    let p2: Vec<u8> = comp.compress_block(dv[65_536u64..98_304u64])?
+    // Block 2 must compress tightly by referencing Block 1's retained 32 KiB window
+    assert p2.len() < 1500u64
+
+    let o0: Vec<u8> = decomp.decompress_block(p0.view_of(), 32_768u64)?
+    let o1: Vec<u8> = decomp.decompress_block(p1.view_of(), 32_768u64)?
+    let o2: Vec<u8> = decomp.decompress_block(p2.view_of(), 32_768u64)?
+    mszip_assert_eq(o0.view_of(), dv[0u64..32_768u64])
+    mszip_assert_eq(o1.view_of(), dv[32_768u64..65_536u64])
+    mszip_assert_eq(o2.view_of(), dv[65_536u64..98_304u64])
+}
