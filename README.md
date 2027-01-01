@@ -1,8 +1,18 @@
 # `cab_archive` (`Blood-Libs/cab-archive`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cab-archive@v0.1.0 --name cab_archive` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/cab-archive/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/cab-archive/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/cab-archive@v0.1.0 --name cab_archive`
+> **Docs & Benchmarks:** [blood-libs.github.io/cab-archive/](https://blood-libs.github.io/cab-archive/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.645 ms | 2.968 ms | **Blood 4.61× faster** |
+| WASM32 `Oz` gz | 9.6 KiB | 38.1 KiB | -75% |
+| Native ELF / RSS | 168.2 KiB / 1900 KiB | 365.0 KiB / 2416 KiB | -54% ELF |
+| LLVM Tests | 36/36 passed (0.85s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) binary codec for **Microsoft Cabinet (`.cab`, MS-CAB v1.3)** archives —
 covering `CFHEADER`, `CFFOLDER`, `CFFILE`, `CFDATA`, official `CSUMCompute` 32-bit XOR checksums,
