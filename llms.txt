@@ -1,0 +1,27 @@
+# cab-archive (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Microsoft Cabinet (.cab) MS-CAB v1.3 codec with CSUMCompute checksum, pure-Blood RFC 1951 MSZIP DEFLATE/INFLATE 32 KiB sliding-window & CabinetWriter
+
+- Version: v0.1.0
+- Package name: cab_archive
+- Install: `blood pkg add github:Blood-Libs/cab-archive@v0.1.0 --name cab_archive`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Compression & Archives
+- Repository: https://github.com/Blood-Libs/cab-archive
+- Docs: https://blood-libs.github.io/cab-archive/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.645 ms vs Rust 2.968 ms (4.61x Rust/Blood)
+- WASM32: Blood 0.717 ms vs Rust 3.783 ms
+- Native ELF: Blood 168.2 KiB vs Rust 365.0 KiB (-54%)
+- Peak RSS: Blood 1900 KiB vs Rust 2416 KiB (-21%)
+
+## Modules (6 source files, 4777 LOC, 12 pub fn)
+- `checksum.blood` (151 LOC, 2 pub fn, 1 pub types)
+- `error.blood` (51 LOC, 0 pub fn, 1 pub types)
+- `mszip.blood` (1112 LOC, 0 pub fn, 5 pub types)
+- `reader.blood` (538 LOC, 2 pub fn, 2 pub types)
+- `types.blood` (769 LOC, 8 pub fn, 39 pub types)
+- `writer.blood` (494 LOC, 0 pub fn, 2 pub types)
